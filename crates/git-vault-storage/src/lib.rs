@@ -2061,10 +2061,10 @@ fn sync_directory(path: &Path) -> io::Result<()> {
         OpenOptions::new()
             .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?
-            .sync_all()
+            .open(path)
+            .and_then(|directory| directory.sync_all())
             .or_else(|error| {
-                // ERROR_INVALID_FUNCTION means this Windows filesystem cannot flush directory handles.
+                // ERROR_INVALID_FUNCTION means this Windows filesystem cannot open or flush directory handles.
                 if error.raw_os_error() == Some(1) {
                     Ok(())
                 } else {
