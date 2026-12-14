@@ -1081,7 +1081,15 @@ fn sync_tree_all(root: &Path) -> Result<()> {
         if metadata.is_dir() {
             sync_tree_all(&path)?;
         } else if metadata.is_file() {
-            sync_file(&path)?;
+            sync_file(&path).map_err(|error| {
+                Error::Io(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not sync restore staging file {}: {error}",
+                        path.display()
+                    ),
+                ))
+            })?;
         } else {
             return Err(Error::Corrupt(
                 "unsupported file in restore staging tree".into(),
@@ -1099,7 +1107,15 @@ fn sync_file(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        OpenOptions::new().write(true).open(path)?.sync_all()
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.sync_all().or_else(|error| {
+            // Some Windows filesystems do not support flushing regular file handles.
+            if error.raw_os_error() == Some(1) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
     }
 }
 
@@ -2078,7 +2094,7 @@ fn directory_sync_warning() -> Option<String> {
     #[cfg(windows)]
     {
         Some(
-            "Windows directory flush support varies by filesystem; file contents were synced, but parent namespace durability is reported as uncertain".into(),
+                "Windows file and directory flush support varies by filesystem; namespace durability is reported as uncertain".into(),
         )
     }
     #[cfg(not(windows))]
