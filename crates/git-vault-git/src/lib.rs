@@ -447,7 +447,7 @@ fn verify_bundle(
         &verify_repo,
         {
             let mut args = strings(&["bundle", "verify"]);
-            args.push(bundle.as_os_str().to_os_string());
+            args.push(git_argument_path(bundle));
             args
         },
     )
@@ -455,7 +455,7 @@ fn verify_bundle(
     let heads = git
         .checked("bundle ref enumeration", &verify_repo, {
             let mut args = strings(&["bundle", "list-heads"]);
-            args.push(bundle.as_os_str().to_os_string());
+            args.push(git_argument_path(bundle));
             args
         })
         .map_err(|error| Error::Corrupt(error.to_string()))?;
@@ -463,6 +463,22 @@ fn verify_bundle(
         compare_advertised_refs(&heads, &expected.refs)?;
     }
     Ok(())
+}
+
+fn git_argument_path(path: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        const VERBATIM_PREFIX: &str = r"\\?\";
+        let path_text = path.as_os_str().to_string_lossy();
+        if let Some(path_text) = path_text.strip_prefix(VERBATIM_PREFIX) {
+            let path_text = path_text
+                .strip_prefix(r"UNC\")
+                .map(|unc_path| format!(r"\\{unc_path}"))
+                .unwrap_or_else(|| path_text.to_owned());
+            return path_text.into();
+        }
+    }
+    path.as_os_str().to_os_string()
 }
 
 fn compare_advertised_refs(output: &[u8], refs: &[GitRef]) -> Result<()> {
