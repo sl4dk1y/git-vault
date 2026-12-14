@@ -34,4 +34,4 @@ GitHub is a read-only source. Provider writes must be explicit, scoped, and idem
 
 Write PRs and issues in English. Keep a PR focused, include validation results, and do not merge it automatically. Never force-push, rewrite published history, delete remote branches, create tags or releases, publish packages/images, or alter existing infrastructure.
 
-The project name remains provisional. Apache-2.0 is a proposal only. Do not add a license grant or publish source code until the owner confirms both the license and public publication.
+The project name remains provisional. Git Vault is licensed under Apache License 2.0; see [`LICENSE`](LICENSE). Do not change the license without explicit owner approval.

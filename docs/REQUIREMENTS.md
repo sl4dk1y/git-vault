@@ -15,7 +15,7 @@
 - Never make changes to an existing Forgejo/Gitea Mirror/Zerobyte instance or other project as part of research or development setup.
 - No remote repository, commit, push, package publication, or release without owner authorization.
 - Documentation is English; reports to the project owner are Russian.
-- Apache-2.0 is provisional and requires owner confirmation before any license is claimed.
+- Apache-2.0 is confirmed by the project owner and applies to the workspace crates through Cargo workspace inheritance.
 
 ## Capability expectations
 

@@ -4,6 +4,7 @@ All notable changes are recorded here. This project has not made a release.
 
 ## Unreleased
 
+- Adopted Apache License 2.0 with a root license file and workspace-inherited crate metadata.
 - Added repository workflow guidance, privacy-safe issue/PR templates, Dependabot configuration, and documentation of ZIP-based history reconstruction.
 - Added local snapshot restore with verify-before-copy, copy-time SHA-256 checks, sibling staging, dry-run, and no-replace publication.
 - Added `git-vault-git` for offline system-Git bundle backup and bare mirror restore, with format-3 Git metadata and ref/HEAD/fsck verification.
