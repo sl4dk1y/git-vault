@@ -1,0 +1,47 @@
+# Threat model
+
+This document describes both implemented MVP controls and planned controls. It does not claim protection against an active local attacker.
+
+## Assets
+
+- GitHub/Forgejo credentials and account access.
+- Private repository Git objects, metadata, comments, and attachments.
+- Backup manifests, content, and integrity metadata.
+- Destination repositories and existing Forgejo state.
+
+## Trust boundaries and actors
+
+- Git Vault process and local filesystem: user-controlled but may be compromised or shared.
+- GitHub and Forgejo APIs: remote services; response bodies and headers are untrusted.
+- Git transport and Git configuration: external executable plus repository-controlled content/configuration.
+- Backup media: may be copied, lost, tampered with, or read by another local account.
+- Operators: may select a wrong repository, destination, restore mode, or deletion policy.
+
+## Main threats and planned controls
+
+| Threat | Planned controls |
+| --- | --- |
+| Token leakage via process list, logs, remote URL, manifest, or crash report | Avoid token CLI arguments; use native credential helpers/keyring or protected environment handoff; redact headers and errors; never persist authorization data. |
+| Accidental source mutation | GitHub provider exposes read-only operations only; least-privilege token scope; review/test HTTP methods and Git refspecs. |
+| Malicious API payload or path traversal | Treat remote names/paths/JSON as untrusted; validate identifiers and canonical paths; enforce snapshot-root confinement and size limits. Provider inputs are not implemented yet. |
+| Malicious Git config/hooks/filter behavior | Isolate Git config/environment, disable or constrain hooks and prompts, avoid shell interpolation, inspect symlinks/submodules/filters, and use an isolated work directory. |
+| Snapshot corruption or tampering | SHA-256 integrity checks, immutable finalized snapshots, offline verify, optional future signatures. Hashes alone do not authenticate data. |
+| Partial writes after crash | Implemented: staging directories, manifest-last protocol, file/directory sync requests, atomic same-filesystem no-replace rename, and preserved operation data. Post-rename sync failures are returned as published with uncertain durability. Staging resume/cleanup is not implemented. |
+| Data loss from restore/sync conflicts or destructive mirror behavior | Dry-run, destination identity confirmation, new-repository default, explicit conflict/deletion policy, audit report, never silently force push. |
+| Rate-limit response interpreted as complete backup | Durable page checkpoints, explicit incomplete status, rate-limit backoff, mark snapshot incomplete if any required page is missing. |
+| Sensitive data left in backups | Local snapshot source is user-selected; Unix vault files/directories are created `0600`/`0700`. Windows inherits ACLs. Encryption-at-rest remains an open design question. |
+| Compromised destination or API mismatch | Verify instance/version/capabilities and OpenAPI, least-privilege destination token, test against disposable instance, report unsupported fields. |
+| Malformed local snapshot manifest or accidental content change | Implemented: size/count limits; strict schema and UTC timestamp validation; path, digest, duplicate/collision, and version checks before payload reads; regular-file checks; lengths; and SHA-256 verification. |
+| Symlink escape or special file encountered during snapshot | Implemented: reject static symbolic links and Windows reparse points in vault internals and payload paths. Not implemented: race-free descriptor-relative traversal against a process concurrently changing the source/vault tree. |
+| Concurrent writers or interrupted publication | Implemented: exclusive create-new lock, UUID operation IDs, stale-process reporting, atomic no-replace rename, and explicit published/uncertain result. PID reuse may make a stale lock appear active; lock recovery remains manual. |
+| Source tree changes while being copied | Per-file size/mtime changes are checked. The whole source is not point-in-time consistent; quiesce the source or use a filesystem snapshot when that guarantee matters. |
+
+## Open security decisions
+
+- Whether snapshot encryption is in scope, and how recovery keys are managed without a mandatory cloud.
+- Credential handoff strategy consistent across macOS, Linux, and Windows.
+- Safe handling policy for Git LFS, submodules, symlinks, and potentially large API attachments.
+- Signature format and key rotation, if authenticity is required beyond corruption detection.
+- Privacy-preserving diagnostic and redaction policy.
+
+The current local snapshot format does not preserve filesystem metadata or authenticate data. A local process with write access to both snapshot data and manifest can replace content and recompute hashes. Windows ACLs are inherited, not set by the application.

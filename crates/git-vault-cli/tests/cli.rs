@@ -1,0 +1,140 @@
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_git-vault"))
+        .args(args)
+        .output()
+        .expect("CLI should start")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn init(vault: &Path) {
+    let output = cli(&["init", "--vault", vault.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}
+
+#[test]
+fn root_and_subcommand_help_are_available() {
+    let root = cli(&["--help"]);
+    assert!(root.status.success());
+    assert!(text(&root.stdout).contains("Usage: git-vault"));
+    for args in [
+        vec!["init", "--help"],
+        vec!["snapshot", "--help"],
+        vec!["snapshot", "create", "--help"],
+        vec!["verify", "--help"],
+        vec!["status", "--help"],
+    ] {
+        let output = cli(&args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(!output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn duplicate_missing_and_inapplicable_arguments_are_rejected() {
+    let temp = tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    for args in [
+        vec!["init", "--vault", "one", "--vault", "two"],
+        vec!["init", "--vault"],
+        vec![
+            "snapshot", "create", "--source", "source", "--vault", "vault", "--vault", "other",
+        ],
+        vec!["snapshot", "list", "--vault", "vault", "--source", "source"],
+        vec!["not-a-command"],
+    ] {
+        let output = cli(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    }
+    assert!(!vault.exists());
+}
+
+#[test]
+fn verify_missing_and_empty_vaults_have_distinct_nonzero_results() {
+    let temp = tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let output = cli(&["verify", "--vault", missing.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output.stderr).contains("missing or unavailable"));
+
+    let vault = temp.path().join("vault");
+    init(&vault);
+    let output = cli(&["verify", "--vault", vault.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(text(&output.stderr).contains("no snapshots to verify"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn verify_success_is_based_on_real_file_checks_and_damage_exits_three() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let vault = temp.path().join("vault");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("file"), "contents").unwrap();
+    init(&vault);
+    let output = cli(&[
+        "snapshot",
+        "create",
+        "--source",
+        source.to_str().unwrap(),
+        "--vault",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let id = text(&output.stdout)
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_owned();
+    let output = cli(&[
+        "verify",
+        "--vault",
+        vault.to_str().unwrap(),
+        "--snapshot",
+        &id,
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("verified true, checked 1, damaged 0, extra 0"));
+
+    fs::write(
+        vault.join("snapshots").join(id).join("data/file"),
+        "tampered",
+    )
+    .unwrap();
+    let output = cli(&["verify", "--vault", vault.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(text(&output.stdout).contains("damaged/missing: file"));
+    assert!(text(&output.stderr).contains("verification found snapshot damage"));
+}
+
+#[test]
+fn stdout_and_stderr_are_separated_for_runtime_errors() {
+    let temp = tempdir().unwrap();
+    let output = cli(&[
+        "status",
+        "--vault",
+        temp.path().join("missing").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+}

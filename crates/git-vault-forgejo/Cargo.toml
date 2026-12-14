@@ -1,0 +1,9 @@
+[package]
+name = "git-vault-forgejo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+git-vault-core = { path = "../git-vault-core" }

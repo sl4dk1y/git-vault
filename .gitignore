@@ -1,0 +1,52 @@
+# Cargo build output
+/target/
+
+# Local snapshot policy; this may contain owner-specific paths or patterns.
+/.backupignore
+
+# Codebase Memory indexes may contain local paths and are regenerated locally.
+/.codebase-memory/
+
+# Exported user backups and archive fixtures.
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# Local vaults and backup output (never exclude Cargo.lock)
+/vault/
+/vaults/
+/.git-vault-local/
+/local-vault/
+/backups/
+/.staging/
+*.gitvault.zip
+*.gitvault.tar
+*.snapshot-archive
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.token
+*.secret
+credentials.json
+secrets.json
+*.pem
+*.key
+*.p12
+*.pfx
+.aws/credentials
+.ssh/
+
+# IDE and operating system files
+.idea/
+.vscode/
+.fleet/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo

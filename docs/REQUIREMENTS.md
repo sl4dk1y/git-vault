@@ -1,0 +1,39 @@
+# Requirements
+
+## Product goals
+
+- Provide local-first backups of GitHub-hosted Git repositories and selected API metadata.
+- Support recovery to a user-controlled Forgejo instance.
+- Offer explicit backup, restore, verify, and synchronization workflows through a CLI.
+- Preserve source API payloads as well as normalized records where those records are collected.
+
+## Constraints
+
+- Stable Rust, Edition 2024; macOS ARM64, Linux, and Windows are initial target platforms.
+- CLI-first, few dependencies, no telemetry, and no mandatory cloud.
+- Treat GitHub as read-only. All GitHub integration must use read-only operations and permissions.
+- Never make changes to an existing Forgejo/Gitea Mirror/Zerobyte instance or other project as part of research or development setup.
+- No remote repository, commit, push, package publication, or release without owner authorization.
+- Documentation is English; reports to the project owner are Russian.
+- Apache-2.0 is provisional and requires owner confirmation before any license is claimed.
+
+## Capability expectations
+
+- Back up repository Git history, refs, and selected provider metadata independently.
+- Verify stored objects and metadata checksums without network access.
+- Resume interrupted backups safely and avoid partially published snapshots.
+- Restore to a new Forgejo repository by default; writes to existing repositories must require explicit selection and conflict policy.
+- Report unsupported or lossy fields instead of claiming exact restoration.
+
+## Current implementation boundary
+
+The current local snapshot MVP initializes a local vault and captures regular files. It does not implement GitHub/Forgejo API integration, Git repository bundle capture, restore, synchronization, encryption, a daemon, web UI, or package distribution.
+
+## Acceptance for this stage
+
+- Missing, empty-valid, uninitialized, incomplete, and corrupt vaults have distinct outcomes.
+- Verification succeeds only after a full manifest and payload check; empty vault verification fails explicitly.
+- Snapshot publication rejects damaged staging content, uses no-replace semantics, and distinguishes post-rename uncertain durability.
+- Static symlinks/reparse points, unsafe paths, unsupported versions, malformed digests/timestamps, and duplicate/conflicting paths are rejected.
+- CI runs formatting, Clippy, tests, and builds on macOS, Linux, and Windows without publishing artifacts.
+- Live metadata-write compatibility with an existing Forgejo pull mirror remains a Build 002 verification item for a disposable instance.

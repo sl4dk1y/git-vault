@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes are recorded here. This project has not made a release.
+
+## Unreleased
+
+- Added explicit vault initialization, snapshot format version 2, local directory capture, SHA-256 verification, no-clobber publication, and active/stale operation reporting.
+- Hardened manifest validation, symlink/reparse traversal, path portability, file-count/size bounds, private Unix permissions, and source-path privacy.
+- Replaced manual CLI parsing with clap and added CLI integration plus storage regression tests.
+- Added `.gitignore`, audit findings, updated threat model, and ADRs for publication, schema versioning, and CLI parsing.
+- GitHub/Forgejo provider integrations, Git bundle capture, restore, and synchronization remain unimplemented.
+- Added initial Rust workspace and cross-platform CI workflow.
+- Added research, requirements, architecture, backup format, API capability, threat model, and project governance documents.

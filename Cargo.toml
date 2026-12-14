@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/git-vault-cli",
+    "crates/git-vault-core",
+    "crates/git-vault-github",
+    "crates/git-vault-forgejo",
+    "crates/git-vault-storage",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Git Vault contributors"]
