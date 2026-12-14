@@ -217,7 +217,7 @@ pub fn restore_repository(
 
     let stage = storage::create_restore_staging(&destination)?;
     let mut clone_args = strings(&["-c", "protocol.file.allow=always", "clone", "--mirror"]);
-    clone_args.push(bundle.path.as_os_str().to_os_string());
+    clone_args.push(git_argument_path(&bundle.path));
     clone_args.push(stage.as_os_str().to_os_string());
     git.checked("bundle clone", scratch.path(), clone_args)
         .map_err(|error| Error::Corrupt(error.to_string()))?;

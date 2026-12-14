@@ -1081,7 +1081,7 @@ fn sync_tree_all(root: &Path) -> Result<()> {
         if metadata.is_dir() {
             sync_tree_all(&path)?;
         } else if metadata.is_file() {
-            File::open(path)?.sync_all()?;
+            sync_file(&path)?;
         } else {
             return Err(Error::Corrupt(
                 "unsupported file in restore staging tree".into(),
@@ -1090,6 +1090,17 @@ fn sync_tree_all(root: &Path) -> Result<()> {
     }
     sync_directory(root)?;
     Ok(())
+}
+
+fn sync_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        OpenOptions::new().write(true).open(path)?.sync_all()
+    }
 }
 
 fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
