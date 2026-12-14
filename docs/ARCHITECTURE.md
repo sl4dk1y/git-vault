@@ -56,7 +56,7 @@ Keep GitHub and Forgejo HTTP clients separate at the boundary, with shared provi
 | `uuid` | Include | Snapshot/vault IDs, Git temporary operation paths, and restore staging names. |
 | `time` | Include | Parse and format RFC 3339 UTC timestamps. |
 | `unicode-normalization` | Include | Detect NFC-equivalent manifest paths before filesystem access. |
-| `libc` / `windows-sys` | Include, target-specific | Platform no-replace rename and process liveness checks. |
+| `libc` / `windows-sys` | Include, target-specific | Platform no-replace rename and process liveness checks, plus Windows hard-link metadata queries. |
 | `tempfile` | Development only | Isolated storage and CLI integration tests; runtime Git scratch directories use private UUID paths and are removed after the operation. |
 | `sqlx` | Reject for initial design | No relational database is needed for portable snapshot metadata/checkpoints; reconsider only with demonstrated query/state needs. |
 | `wiremock` | Defer | Add with isolated HTTP provider tests. |
