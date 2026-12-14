@@ -2180,7 +2180,7 @@ fn process_is_alive(pid: u32) -> bool {
         }
         // SAFETY: handle is non-null and returned by OpenProcess.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-        return true;
+        true
     }
 }
 
