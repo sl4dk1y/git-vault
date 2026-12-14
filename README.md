@@ -1,6 +1,8 @@
 # Git Vault
 
-Git Vault is a proposed local-first, privacy-first tool for backing up GitHub repositories and recovering code and selected metadata to self-hosted Forgejo. GitHub is a read-only source; no cloud account or telemetry service is required by the design.
+> **Pre-alpha — not production-ready.** Git Vault does not encrypt vault contents. Anyone who can read the vault filesystem may read the backed-up data. Keep vaults on storage with appropriate access controls.
+
+Git Vault is a local-first tool for backing up Git repositories and, in a future build, selected GitHub metadata for recovery to self-hosted Forgejo. GitHub is designed as a read-only source; no cloud account or telemetry service is required.
 
 The local snapshot and restore engine and offline Git bundle flow are implemented. The tool requires explicit vault initialization, verifies content with SHA-256 manifests, restores only into new destinations, and uses the system Git executable for local repository bundles. GitHub/Forgejo integration and synchronization are not implemented.
 
@@ -33,6 +35,12 @@ cargo run -p git-vault-cli -- git restore --vault ./backup --snapshot <ID> --des
 
 Local file snapshots capture regular files only and reject links, hard-linked payloads, and non-portable paths. Local restore requires an absent destination and does not restore filesystem metadata. Git bundle snapshots capture objects reachable from refs plus the recorded HEAD state; they omit uncommitted and untracked files, Git LFS payloads, submodule repositories, provider metadata, and local Git configuration. Snapshot format 2 remains readable; Git bundles use format 3. No automatic migration is performed. Hashes detect accidental changes but do not authenticate snapshots. A copied directory is not a point-in-time filesystem snapshot. See [`docs/RESTORE.md`](docs/RESTORE.md), [`docs/GIT_BACKUP.md`](docs/GIT_BACKUP.md), [`docs/BACKUP_FORMAT.md`](docs/BACKUP_FORMAT.md), and [`docs/audits/AUDIT_001.md`](docs/audits/AUDIT_001.md).
 
+Vaults are not encrypted, signed, or authenticated. SHA-256 checks detect content changes relative to the manifest but do not protect data from a writer who can replace both. Do not store sensitive backups on shared or untrusted storage without separate encryption and access controls.
+
+## Roadmap
+
+BUILD 003 is proposed and not started: GitHub read-only discovery and metadata export, Forgejo capability discovery and opt-in metadata restore, and resumable synchronization with conflict reporting. Remaining BUILD 002 work includes validating filesystem durability and path behavior on Linux and Windows. See [`ROADMAP.md`](ROADMAP.md).
+
 ## Documentation
 
 - [Requirements](docs/REQUIREMENTS.md)
@@ -44,6 +52,7 @@ Local file snapshots capture regular files only and reject links, hard-linked pa
 - [Git bundle backup and restore](docs/GIT_BACKUP.md)
 - [Threat model](docs/THREAT_MODEL.md)
 - [Roadmap](ROADMAP.md)
+- [Reconstructed development history](docs/HISTORY_RECONSTRUCTION.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)

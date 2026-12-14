@@ -4,6 +4,7 @@ All notable changes are recorded here. This project has not made a release.
 
 ## Unreleased
 
+- Added repository workflow guidance, privacy-safe issue/PR templates, Dependabot configuration, and documentation of ZIP-based history reconstruction.
 - Added local snapshot restore with verify-before-copy, copy-time SHA-256 checks, sibling staging, dry-run, and no-replace publication.
 - Added `git-vault-git` for offline system-Git bundle backup and bare mirror restore, with format-3 Git metadata and ref/HEAD/fsck verification.
 - Fixed a VaultLock release/Drop race and bounded `.backupignore` rule parsing and matching; wildcard matching treats `?` as one Unicode scalar.

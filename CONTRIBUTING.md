@@ -1,5 +1,7 @@
 # Contributing
 
+> **Pre-alpha:** Git Vault is not production-ready. It has no encryption at rest, and provider integration is not implemented.
+
 Thanks for your interest. The project implements local snapshots and restore, plus offline Git bundle backup and bare mirror restore. Provider integration remains in design/build planning. Please discuss substantial format or security changes before implementing them.
 
 ## Development setup
@@ -13,7 +15,7 @@ cargo test --workspace --locked
 cargo build --workspace --locked
 ```
 
-The storage and CLI tests use temporary directories only. Do not run backup or recovery experiments against real user repositories or an existing Forgejo instance.
+The storage, Git, and CLI tests use isolated temporary directories and synthetic repositories only. Do not run backup or recovery experiments against real user repositories or an existing Forgejo instance.
 
 Keep documentation in English. Keep dependencies minimal and add one only when an implementation needs it. Never add telemetry or mandatory hosted services. Do not include real credentials, private repository data, or copied closed-source code.
 
@@ -21,4 +23,15 @@ Keep documentation in English. Keep dependencies minimal and add one only when a
 
 GitHub is a read-only source. Provider writes must be explicit, scoped, and idempotent. Do not experiment against an existing Forgejo, Gitea Mirror, Zerobyte, or other project instance without authorization from its owner. Do not publish packages or artifacts, create a remote repository, or perform Git publication actions without explicit approval.
 
-The project name and license remain provisional; do not publish under the current name or claim a license until the owner resolves these questions.
+## Branches and commits
+
+- Use `main` as the base branch. Use `feature/*`, `fix/*`, `docs/*`, `chore/*`, or `audit/*` for work branches.
+- Write commit messages in English with Conventional Commit prefixes: `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`, `build:`, `ci:`, or `chore:`.
+- Review the staged file list and complete staged diff before committing. Never stage everything with `git add .`.
+- Keep Git identity local to this repository. Do not change global Git settings or expose a private email address; use a verified GitHub noreply address.
+
+## Pull requests and publication
+
+Write PRs and issues in English. Keep a PR focused, include validation results, and do not merge it automatically. Never force-push, rewrite published history, delete remote branches, create tags or releases, publish packages/images, or alter existing infrastructure.
+
+The project name remains provisional. Apache-2.0 is a proposal only. Do not add a license grant or publish source code until the owner confirms both the license and public publication.

@@ -17,3 +17,14 @@
 - Do not publish, create a remote repository, commit, push, or release without explicit approval.
 - Do not install system components without explicit approval.
 - The project name and license are provisional decisions; do not rename or publish under them without owner review.
+
+## Git Vault repository workflow
+
+- The owner has authorized repository-local branches and commits, fetch/push, GitHub Issues, labels, milestones, Pull Requests, and Actions checks for this repository only. Never apply this authorization to another project or repository.
+- Use `main` as the base branch. Name work branches `feature/*`, `fix/*`, `docs/*`, `chore/*`, or `audit/*`.
+- Use Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`, `build:`, `ci:`, `chore:`). Commit messages, PRs, and issues are English; owner reports are Russian.
+- Review the explicit staged file list and staged diff before each commit. Never use `git add .`.
+- Do not rewrite published history, force push, delete remote branches, merge PRs, create tags/releases, publish crates or images, alter repository visibility/security settings, or modify existing infrastructure.
+- Do not add a license file or SPDX license grant until the owner confirms the license. Do not publish source code until the owner confirms the license and public publication.
+- Keep Git identity repository-local when needed. Do not modify global Git configuration or expose the owner's private email; prefer the verified GitHub noreply address.
+- Before fetch or push, confirm the remote is this Git Vault repository and inspect remote refs/history. Never push over existing history.

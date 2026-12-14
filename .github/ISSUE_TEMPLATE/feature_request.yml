@@ -1,0 +1,22 @@
+name: Feature request
+description: Propose a focused improvement to Git Vault.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: limitations
+    attributes:
+      label: Security, compatibility, or data fidelity considerations
+    validations:
+      required: false

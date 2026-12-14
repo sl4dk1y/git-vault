@@ -1,6 +1,7 @@
 # AUDIT 001: Storage and CLI hardening
 
 **Status:** addressed for the current local snapshot implementation
+
 **Scope:** workspace source, storage format, filesystem operations, CLI, tests, and documentation
 **Test host:** macOS ARM64 (`Darwin arm64`)
 
