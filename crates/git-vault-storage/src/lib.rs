@@ -2145,12 +2145,12 @@ fn file_link_count(path: &Path, metadata: &fs::Metadata) -> io::Result<u64> {
             FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
         };
 
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let encoded_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // Request metadata access only so verification does not need read access to the payload.
         // SAFETY: the UTF-16 path is terminated and all pointer arguments remain valid for the call.
         let handle = unsafe {
             CreateFileW(
-                path.as_ptr(),
+                encoded_path.as_ptr(),
                 FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
@@ -2160,7 +2160,14 @@ fn file_link_count(path: &Path, metadata: &fs::Metadata) -> io::Result<u64> {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot open file metadata for hard-link check {}: {error}",
+                    path.display()
+                ),
+            ));
         }
         // SAFETY: CreateFileW returned a valid owned handle, which File closes on drop.
         let file = unsafe { File::from_raw_handle(handle) };
@@ -2169,7 +2176,14 @@ fn file_link_count(path: &Path, metadata: &fs::Metadata) -> io::Result<u64> {
         let succeeded =
             unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) };
         if succeeded == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot query file metadata for hard-link check {}: {error}",
+                    path.display()
+                ),
+            ));
         }
         // SAFETY: GetFileInformationByHandle initialized the structure on success.
         Ok(u64::from(
