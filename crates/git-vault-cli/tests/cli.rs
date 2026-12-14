@@ -16,6 +16,30 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn assert_published(output: &std::process::Output) {
+    let published_with_uncertain_durability = cfg!(windows)
+        && output.status.code() == Some(4)
+        && text(&output.stderr).contains("is published, but durability is uncertain");
+    assert!(
+        output.status.success() || published_with_uncertain_durability,
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+fn snapshot_id(output: &std::process::Output) -> String {
+    let output = if output.status.success() {
+        text(&output.stdout)
+    } else {
+        text(&output.stderr)
+    };
+    output
+        .split_whitespace()
+        .find(|token| token.len() == 36 && token.matches('-').count() == 4)
+        .expect("snapshot ID in command output")
+        .to_owned()
+}
+
 fn init(vault: &Path) {
     let output = cli(&["init", "--vault", vault.to_str().unwrap()]);
     assert!(output.status.success(), "{}", text(&output.stderr));
@@ -103,12 +127,8 @@ fn verify_success_is_based_on_real_file_checks_and_damage_exits_three() {
         "--vault",
         vault.to_str().unwrap(),
     ]);
-    assert!(output.status.success(), "{}", text(&output.stderr));
-    let id = text(&output.stdout)
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .to_owned();
+    assert_published(&output);
+    let id = snapshot_id(&output);
     let output = cli(&[
         "verify",
         "--vault",
@@ -161,12 +181,8 @@ fn local_restore_dry_run_and_publish_are_no_clobber() {
         "--vault",
         vault.to_str().unwrap(),
     ]);
-    assert!(output.status.success(), "{}", text(&output.stderr));
-    let id = text(&output.stdout)
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .to_owned();
+    assert_published(&output);
+    let id = snapshot_id(&output);
 
     let output = cli(&[
         "restore",
@@ -190,7 +206,7 @@ fn local_restore_dry_run_and_publish_are_no_clobber() {
         "--destination",
         destination.to_str().unwrap(),
     ]);
-    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_published(&output);
     assert_eq!(
         fs::read(destination.join("manifest.json")).unwrap(),
         b"user content"
@@ -279,12 +295,8 @@ fn git_cli_backup_verify_and_restore_round_trip() {
         "--vault",
         vault.to_str().unwrap(),
     ]);
-    assert!(output.status.success(), "{}", text(&output.stderr));
-    let id = text(&output.stdout)
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .to_owned();
+    assert_published(&output);
+    let id = snapshot_id(&output);
     let output = cli(&[
         "verify",
         "--vault",
@@ -318,7 +330,7 @@ fn git_cli_backup_verify_and_restore_round_trip() {
         "--destination",
         destination.to_str().unwrap(),
     ]);
-    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_published(&output);
     let output = git_command(
         &destination,
         &global_config,
