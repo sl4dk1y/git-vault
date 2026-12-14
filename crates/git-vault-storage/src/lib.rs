@@ -417,7 +417,8 @@ pub fn create_git_snapshot(
             lock_result.err().map(|error| {
                 format!("snapshot is published; operation lock cleanup failed: {error}")
             })
-        });
+        })
+        .or_else(directory_sync_warning);
     Ok(SnapshotCreation {
         id,
         state: if durability_detail.is_some() {
@@ -571,11 +572,15 @@ fn create_snapshot_with_hook(
         .and_then(|_| sync_directory(&staging_root))
         .and_then(|_| sync_directory(&snapshots_root));
     let lock_result = _lock.release();
-    let durability_detail = sync_result.err().map(|e| e.to_string()).or_else(|| {
-        lock_result
-            .err()
-            .map(|e| format!("snapshot is published; operation lock cleanup failed: {e}"))
-    });
+    let durability_detail = sync_result
+        .err()
+        .map(|e| e.to_string())
+        .or_else(|| {
+            lock_result
+                .err()
+                .map(|e| format!("snapshot is published; operation lock cleanup failed: {e}"))
+        })
+        .or_else(directory_sync_warning);
     Ok(SnapshotCreation {
         id,
         state: if durability_detail.is_some() {
@@ -756,7 +761,8 @@ fn restore_snapshot_with_hook(
     )
     .and_then(|_| sync_directory(parent))
     .err()
-    .map(|error| error.to_string());
+    .map(|error| error.to_string())
+    .or_else(directory_sync_warning);
     Ok(RestoreResult {
         files,
         bytes: total_bytes,
@@ -1057,7 +1063,7 @@ pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<Res
         }
         Err(error) => return Err(Error::Io(error)),
     }
-    if sync_directory(parent).is_err() {
+    if sync_directory(parent).is_err() || directory_sync_warning().is_some() {
         Ok(RestoreState::PublishedWithUncertainDurability)
     } else {
         Ok(RestoreState::Published)
@@ -2046,7 +2052,26 @@ fn sync_directory(path: &Path) -> io::Result<()> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?
             .sync_all()
+            .or_else(|error| {
+                // ERROR_INVALID_FUNCTION means this Windows filesystem cannot flush directory handles.
+                if error.raw_os_error() == Some(1) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
     }
+}
+
+fn directory_sync_warning() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(
+            "Windows directory flush support varies by filesystem; file contents were synced, but parent namespace durability is reported as uncertain".into(),
+        )
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
@@ -2745,7 +2770,14 @@ mod tests {
         let id = create(&source, &vault);
         let destination = temp.path().join("restored");
         let result = restore_snapshot(&vault, &id, &destination, false).unwrap();
-        assert_eq!(result.state, RestoreState::Published);
+        assert_eq!(
+            result.state,
+            if cfg!(windows) {
+                RestoreState::PublishedWithUncertainDurability
+            } else {
+                RestoreState::Published
+            }
+        );
         assert_eq!(result.files, 2);
         assert_eq!(
             fs::read(destination.join("manifest.json")).unwrap(),
@@ -2769,7 +2801,14 @@ mod tests {
         assert_eq!(result.files, 0);
         assert!(!destination.exists());
         let result = restore_snapshot(&vault, &id, &destination, false).unwrap();
-        assert_eq!(result.state, RestoreState::Published);
+        assert_eq!(
+            result.state,
+            if cfg!(windows) {
+                RestoreState::PublishedWithUncertainDurability
+            } else {
+                RestoreState::Published
+            }
+        );
         assert!(destination.is_dir());
         assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
     }
