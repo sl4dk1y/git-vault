@@ -31,7 +31,11 @@ fn root_and_subcommand_help_are_available() {
         vec!["snapshot", "--help"],
         vec!["snapshot", "create", "--help"],
         vec!["verify", "--help"],
+        vec!["restore", "--help"],
         vec!["status", "--help"],
+        vec!["git", "--help"],
+        vec!["git", "backup", "--help"],
+        vec!["git", "restore", "--help"],
     ] {
         let output = cli(&args);
         assert!(
@@ -137,4 +141,189 @@ fn stdout_and_stderr_are_separated_for_runtime_errors() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
+}
+
+#[test]
+fn local_restore_dry_run_and_publish_are_no_clobber() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let vault = temp.path().join("vault");
+    let destination = temp.path().join("restored");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::write(source.join("manifest.json"), "user content").unwrap();
+    fs::write(source.join("nested/данные.txt"), "value").unwrap();
+    init(&vault);
+    let output = cli(&[
+        "snapshot",
+        "create",
+        "--source",
+        source.to_str().unwrap(),
+        "--vault",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let id = text(&output.stdout)
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_owned();
+
+    let output = cli(&[
+        "restore",
+        "--vault",
+        vault.to_str().unwrap(),
+        "--snapshot",
+        &id,
+        "--destination",
+        destination.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!destination.exists());
+
+    let output = cli(&[
+        "restore",
+        "--vault",
+        vault.to_str().unwrap(),
+        "--snapshot",
+        &id,
+        "--destination",
+        destination.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        fs::read(destination.join("manifest.json")).unwrap(),
+        b"user content"
+    );
+    assert_eq!(
+        fs::read(destination.join("nested/данные.txt")).unwrap(),
+        b"value"
+    );
+
+    let output = cli(&[
+        "restore",
+        "--vault",
+        vault.to_str().unwrap(),
+        "--snapshot",
+        &id,
+        "--destination",
+        destination.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        fs::read(destination.join("manifest.json")).unwrap(),
+        b"user content"
+    );
+}
+
+fn git_command(repository: &Path, global_config: &Path, arguments: &[&str]) -> Output {
+    let mut command = Command::new("git");
+    command
+        .args(arguments)
+        .current_dir(repository)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", repository)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", global_config)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn git_cli_backup_verify_and_restore_round_trip() {
+    let temp = tempdir().unwrap();
+    let repository = temp.path().join("repository with spaces Ω");
+    let vault = temp.path().join("vault");
+    let destination = temp.path().join("restored mirror");
+    let global_config = temp.path().join("empty.gitconfig");
+    fs::write(&global_config, "").unwrap();
+    fs::create_dir(&repository).unwrap();
+    let output = git_command(
+        &repository,
+        &global_config,
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    fs::write(repository.join("code.rs"), "fn main() {}\n").unwrap();
+    let output = git_command(&repository, &global_config, &["add", "-A"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let output = git_command(
+        &repository,
+        &global_config,
+        &[
+            "-c",
+            "user.name=CLI Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial",
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let output = git_command(&repository, &global_config, &["branch", "secondary"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    init(&vault);
+
+    let output = cli(&[
+        "git",
+        "backup",
+        "--repo",
+        repository.to_str().unwrap(),
+        "--vault",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let id = text(&output.stdout)
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_owned();
+    let output = cli(&[
+        "verify",
+        "--vault",
+        vault.to_str().unwrap(),
+        "--snapshot",
+        &id,
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("Git bundle: valid"));
+
+    let output = cli(&[
+        "git",
+        "restore",
+        "--vault",
+        vault.to_str().unwrap(),
+        "--snapshot",
+        &id,
+        "--destination",
+        destination.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!destination.exists());
+    let output = cli(&[
+        "git",
+        "restore",
+        "--vault",
+        vault.to_str().unwrap(),
+        "--snapshot",
+        &id,
+        "--destination",
+        destination.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let output = git_command(
+        &destination,
+        &global_config,
+        &["rev-parse", "--is-bare-repository"],
+    );
+    assert!(output.status.success());
+    assert_eq!(text(&output.stdout).trim(), "true");
 }

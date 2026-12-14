@@ -1,7 +1,10 @@
 use clap::{Parser, Subcommand};
+use git_vault_git::{
+    Error as GitError, backup_repository, restore_repository, verify_snapshot_bundle,
+};
 use git_vault_storage::{
-    Error, OperationState, PublicationState, StagingState, create_snapshot, init_vault,
-    list_snapshots, operation_state, staging_operations, verify,
+    Error, OperationState, PublicationState, RestoreState, StagingState, create_snapshot,
+    init_vault, list_snapshots, operation_state, restore_snapshot, staging_operations, verify,
 };
 use std::{path::PathBuf, process};
 
@@ -35,6 +38,22 @@ enum Command {
         #[arg(long, value_name = "ID")]
         snapshot: Option<String>,
     },
+    /// Create or restore full local Git bundles.
+    Git {
+        #[command(subcommand)]
+        command: GitCommand,
+    },
+    /// Restore a verified snapshot into a new directory.
+    Restore {
+        #[arg(long, value_name = "DIR")]
+        vault: PathBuf,
+        #[arg(long, value_name = "ID")]
+        snapshot: String,
+        #[arg(long, value_name = "DIR")]
+        destination: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show snapshots and interrupted or active operations.
     Status {
         #[arg(long, value_name = "DIR")]
@@ -55,6 +74,28 @@ enum SnapshotCommand {
     List {
         #[arg(long, value_name = "DIR")]
         vault: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GitCommand {
+    /// Back up a local Git repository into a self-contained bundle snapshot.
+    Backup {
+        #[arg(long, value_name = "DIR")]
+        repo: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        vault: PathBuf,
+    },
+    /// Restore a verified Git bundle as a new bare mirror repository.
+    Restore {
+        #[arg(long, value_name = "DIR")]
+        vault: PathBuf,
+        #[arg(long, value_name = "ID")]
+        snapshot: String,
+        #[arg(long, value_name = "DIR")]
+        destination: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -104,7 +145,8 @@ fn run(cli: Cli) -> std::result::Result<(), (i32, String)> {
             let reports = verify(&vault, snapshot.as_deref()).map_err(map_error)?;
             let mut failed = false;
             for (id, report) in reports {
-                failed |= !report.is_clean();
+                let clean = report.is_clean();
+                failed |= !clean;
                 println!(
                     "{id}: verified {}, checked {}, damaged {}, extra {}",
                     report.verified,
@@ -118,6 +160,9 @@ fn run(cli: Cli) -> std::result::Result<(), (i32, String)> {
                 for path in report.extra {
                     println!("  unexpected: {path}");
                 }
+                if clean && verify_snapshot_bundle(&vault, &id).map_err(map_git_error)? {
+                    println!("  Git bundle: valid");
+                }
             }
             if failed {
                 Err((
@@ -126,6 +171,101 @@ fn run(cli: Cli) -> std::result::Result<(), (i32, String)> {
                 ))
             } else {
                 Ok(())
+            }
+        }
+        Command::Git { command } => match command {
+            GitCommand::Backup { repo, vault } => {
+                let result = backup_repository(&repo, &vault).map_err(map_git_error)?;
+                match result.state {
+                    PublicationState::Published => {
+                        println!("Created Git bundle snapshot {}", result.id);
+                        Ok(())
+                    }
+                    PublicationState::PublishedWithUncertainDurability => Err((
+                        4,
+                        format!(
+                            "Git snapshot {} is published, but durability is uncertain: {}",
+                            result.id,
+                            result
+                                .durability_detail
+                                .unwrap_or_else(|| "sync failed".into())
+                        ),
+                    )),
+                }
+            }
+            GitCommand::Restore {
+                vault,
+                snapshot,
+                destination,
+                dry_run,
+            } => {
+                let result = restore_repository(&vault, &snapshot, &destination, dry_run)
+                    .map_err(map_git_error)?;
+                match result.state {
+                    RestoreState::DryRunReady => {
+                        println!(
+                            "Dry run: Git snapshot {snapshot} has {} refs ({}) and can be restored to {}",
+                            result.refs,
+                            result.object_format,
+                            destination.display()
+                        );
+                        Ok(())
+                    }
+                    RestoreState::Published => {
+                        println!(
+                            "Restored Git snapshot {snapshot}: {} refs ({}) to {}",
+                            result.refs,
+                            result.object_format,
+                            destination.display()
+                        );
+                        Ok(())
+                    }
+                    RestoreState::PublishedWithUncertainDurability => Err((
+                        4,
+                        format!(
+                            "Git restore is published, but durability is uncertain for {}",
+                            destination.display()
+                        ),
+                    )),
+                }
+            }
+        },
+        Command::Restore {
+            vault,
+            snapshot,
+            destination,
+            dry_run,
+        } => {
+            let result =
+                restore_snapshot(&vault, &snapshot, &destination, dry_run).map_err(map_error)?;
+            match result.state {
+                RestoreState::DryRunReady => {
+                    println!(
+                        "Dry run: snapshot {snapshot} is clean; {} files ({} bytes) can be restored to {}",
+                        result.files,
+                        result.bytes,
+                        destination.display()
+                    );
+                    Ok(())
+                }
+                RestoreState::Published => {
+                    println!(
+                        "Restored snapshot {snapshot}: {} files ({} bytes) to {}",
+                        result.files,
+                        result.bytes,
+                        destination.display()
+                    );
+                    Ok(())
+                }
+                RestoreState::PublishedWithUncertainDurability => Err((
+                    4,
+                    format!(
+                        "restore is published, but durability is uncertain: {}",
+                        result
+                            .durability_detail
+                            .unwrap_or_else(|| "sync failed".into())
+                    ),
+                )),
             }
         }
         Command::Status { vault } => {
@@ -166,4 +306,14 @@ fn map_error(error: Error) -> (i32, String) {
         Error::Busy(_) | Error::StaleLock(_) | Error::Io(_) => 5,
     };
     (code, error.to_string())
+}
+
+fn map_git_error(error: GitError) -> (i32, String) {
+    match error {
+        GitError::Storage(error) => map_error(error),
+        GitError::Invalid(message) => (2, format!("invalid Git input: {message}")),
+        GitError::Corrupt(message) => (3, format!("corrupt Git snapshot: {message}")),
+        GitError::Git(message) => (5, format!("Git operation failed: {message}")),
+        GitError::Io(error) => (5, format!("I/O error: {error}")),
+    }
 }

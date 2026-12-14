@@ -1,7 +1,6 @@
 # AUDIT 001: Storage and CLI hardening
 
 **Status:** addressed for the current local snapshot implementation
-
 **Scope:** workspace source, storage format, filesystem operations, CLI, tests, and documentation
 **Test host:** macOS ARM64 (`Darwin arm64`)
 
@@ -51,3 +50,14 @@ On macOS ARM64, all required workspace gates passed after the final code changes
 Manual smoke checks confirmed `--help` and `--version`, missing-vault failure (exit 2), empty initialized-vault verification failure (exit 4), snapshot creation (exit 0), and actual payload verification (exit 0 with one checked file). Automated CLI tests also verify stdout/stderr separation, malformed arguments, damaged snapshots, and empty/missing vault distinctions.
 
 Linux and Windows were not run locally. Cross-platform CI is configured, but those platform results must be established by CI before claiming those hosts were tested. No GitHub, Forgejo, or other external infrastructure was modified. No repository was initialized, and no commit, push, tag, release, or package publication was performed.
+
+## BUILD 002 addendum
+
+The BUILD 002 implementation extended the original audit with restore and offline Git bundle flows. The original findings above remain scoped to the storage and CLI state at the time of Audit 001; the following regression checks and controls were added afterward:
+
+- **VaultLock release/Drop race:** release now relinquishes ownership of the old lock path before unlinking it. A deterministic hook test recreates a replacement lock between those steps and confirms Drop does not remove the replacement.
+- **`.backupignore`:** the UTF-8 file is bounded to 1 MiB, 256 rules, 4,096 bytes and 128 wildcards per pattern, with a 100,000,000 estimated character-operation budget. The supported `*`, `**`, and `?` matcher is Unicode-scalar aware. Negation, absolute paths, backslashes, character classes, and braces are rejected. The file remains included in the snapshot; restore never applies ignore rules.
+- **Local restore:** verifies the whole snapshot and copy-time hashes, checks the staged tree, and publishes only to an absent destination with a no-replace rename. Tests cover dry-run, corrupt payload, changed data after initial verification, unsafe/overlapping/existing destinations, pre- and post-publication errors, and a destination race.
+- **Git backup and restore:** schema 3 records bundle metadata, refs, object IDs, object format, and HEAD. System Git creates/verifies the bundle and reconstructs a bare mirror; refs and object IDs are compared and strict `git fsck` runs before publication. Tests cover ordinary and bare repositories, branches and tags, detached HEAD, SHA-256 repositories where supported, corrupt bundles, unsupported source types, and unchanged source state.
+
+The BUILD 002 test host remains macOS ARM64. Linux and Windows have not been run locally. System Git operations have a 120-second command timeout and bounded captured output. The implementation does not claim race-free protection against an active local attacker or physical-media durability guarantees. See [ADR 0005](../adr/0005-local-restore.md), [ADR 0006](../adr/0006-git-bundle-snapshots.md), [local restore](../RESTORE.md), and [Git bundle backup](../GIT_BACKUP.md).

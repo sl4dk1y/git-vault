@@ -11,7 +11,7 @@ CLI
  └─ Forgejo API + Git provider ──── explicit recovery/synchronization writes
 ```
 
-The provider operations remain planned. `git-vault-storage` implements explicit vault initialization, provider-neutral local directory snapshots, manifest checksums, staging, publication, lock reporting, and verification. It deliberately does not yet capture Git bundles or provider metadata.
+Provider APIs remain planned. `git-vault-storage` implements explicit vault initialization, local snapshot format v2, Git bundle snapshot format v3 metadata, verification, staging, lock reporting, and no-replace publication/restore primitives. `git-vault-git` uses the system Git executable to create and restore offline bundles; it does not contact remotes.
 
 ## Responsibilities
 
@@ -20,6 +20,7 @@ The provider operations remain planned. `git-vault-storage` implements explicit 
 - `git-vault-github`: read-only source discovery and API payload collection. It must not expose mutation methods.
 - `git-vault-forgejo`: capability/version discovery and explicit, opt-in destination writes.
 - `git-vault-storage`: local paths, staged snapshot writes, hashes, manifest validation, and snapshot reads. The MVP currently accepts regular files only.
+- `git-vault-git`: system Git process isolation, repository eligibility checks, bundle creation/verification, mirror restore, and refs/HEAD comparison. It depends on storage for versioned Git metadata and safe publication; storage does not depend on the Git crate.
 
 Keep crate boundaries only while they prevent accidental writes or clarify provider-specific responsibilities. Do not add a generic plugin framework, event bus, database, or async runtime before measured need.
 
@@ -27,7 +28,8 @@ Keep crate boundaries only while they prevent accidental writes or clarify provi
 
 - **Backup**: discover selected repositories; fetch Git refs; capture selected API pages as raw response payloads; normalize supported fields; write a temporary snapshot; verify its checksums; atomically publish with no-replace semantics; then advance the checkpoint.
 - **Verify**: operate offline; require a valid initialized vault and at least one selected snapshot; validate manifest schema and paths before opening payloads, then check file lengths and SHA-256 hashes. An empty vault is explicitly reported as “no snapshots to verify,” not successful verification.
-- **Restore**: default to creating a new destination repository or restoring to a new local directory. Existing destination updates require an explicit policy and dry-run preview. Keep Git data and metadata phases separate and report partial results.
+- **Local restore**: verify the complete snapshot, copy only manifest-declared files into a sibling staging directory, hash while copying, verify staged output, then publish to an absent destination with a no-replace rename. `--dry-run` performs read-only validation.
+- **Git backup/restore**: create a self-contained bundle of all refs under `refs/`, record symbolic or detached HEAD and Git object format in schema v3, then restore as a bare mirror. Verify refs, object IDs, bundle integrity, and `git fsck` before publication. User configuration, provider metadata, and LFS/submodule payloads are outside this scope.
 - **Sync**: compare source snapshot identity and destination mappings; use deterministic idempotency keys; distinguish source updates, destination edits, and deletions. Require explicit deletion behavior. A conflict is a reportable state, never silently last-write-wins.
 
 ## Git transport decision
@@ -50,14 +52,14 @@ Keep GitHub and Forgejo HTTP clients separate at the boundary, with shared provi
 | `thiserror` | Defer | Add when core/provider error enums exist. |
 | `anyhow` | Defer | CLI-only context can be useful, but avoid before there are fallible operations. |
 | `tracing` | Defer | Add when there are operational events; ensure secrets are redacted. |
-| `sha2` | Include | Stream SHA-256 calculation and offline snapshot verification. |
-| `time` | Include | Parse and format RFC 3339 UTC timestamps; replaces handwritten calendar math. |
-| `uuid` | Include | Generate collision-resistant operation, snapshot, and vault IDs. |
+| `sha2` | Include | Stream snapshot SHA-256 and re-check bundle digests around Git verification and restoration. |
+| `uuid` | Include | Snapshot/vault IDs, Git temporary operation paths, and restore staging names. |
+| `time` | Include | Parse and format RFC 3339 UTC timestamps. |
 | `unicode-normalization` | Include | Detect NFC-equivalent manifest paths before filesystem access. |
-| `libc` / `windows-sys` | Include, target-specific | Platform no-replace rename and process liveness checks for the operation lock. |
-| `tempfile` | Development only | Isolated storage and CLI integration tests; not a runtime dependency. |
+| `libc` / `windows-sys` | Include, target-specific | Platform no-replace rename and process liveness checks. |
+| `tempfile` | Development only | Isolated storage and CLI integration tests; runtime Git scratch directories use private UUID paths and are removed after the operation. |
 | `sqlx` | Reject for initial design | No relational database is needed for portable snapshot metadata/checkpoints; reconsider only with demonstrated query/state needs. |
 | `wiremock` | Defer | Add with isolated HTTP provider tests. |
 | `keyring` | Defer | Prefer native credential helper/keyring integration after threat-model and platform behavior tests; no plaintext token store in the scaffold. |
 
-The runtime dependency set is limited to the implemented CLI and local snapshot format. No async runtime, HTTP client, database, or provider SDK is included.
+The runtime dependency set is limited to the implemented CLI, local snapshot format, and Git process wrapper. No async runtime, HTTP client, database, or provider SDK is included. System Git is required only for Git bundle commands and Git snapshot verification.

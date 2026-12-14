@@ -6,6 +6,7 @@ members = [
     "crates/git-vault-github",
     "crates/git-vault-forgejo",
     "crates/git-vault-storage",
+    "crates/git-vault-git",
 ]
 
 [workspace.package]

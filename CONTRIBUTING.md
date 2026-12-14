@@ -1,16 +1,16 @@
 # Contributing
 
-Thanks for your interest. The project has a local snapshot MVP; provider integration remains in design/build planning. Please discuss substantial format or security changes before implementing them.
+Thanks for your interest. The project implements local snapshots and restore, plus offline Git bundle backup and bare mirror restore. Provider integration remains in design/build planning. Please discuss substantial format or security changes before implementing them.
 
 ## Development setup
 
-Install stable Rust with the `rustfmt` and `clippy` components and Cargo. Local snapshots do not require system Git. Do not install or change system components as part of project automation.
+Install stable Rust with the `rustfmt` and `clippy` components and Cargo. Local file snapshots do not require system Git; Git bundle backup, restore, and verification do. Do not install or change system components as part of project automation.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --workspace
+cargo test --workspace --locked
+cargo build --workspace --locked
 ```
 
 The storage and CLI tests use temporary directories only. Do not run backup or recovery experiments against real user repositories or an existing Forgejo instance.

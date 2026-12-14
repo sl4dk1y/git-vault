@@ -36,13 +36,29 @@ The manifest contains no absolute source path. Path validation rejects traversal
 
 Version 1 snapshots used a different layout and have no vault marker. Git Vault does not automatically initialize, rewrite, migrate, or treat those snapshots as version 2. A non-empty unmarked directory is rejected. When a version 1 snapshot is presented inside an otherwise valid vault, verification reports an unsupported legacy schema version. No migration utility is currently provided.
 
+## Git bundle schema version 3
+
+Git repositories use a distinct snapshot format (`git-vault-git-snapshot`, `schema_version` `3`) and source kind (`git-repository`):
+
+```text
+snapshots/<snapshot-uuid>/
+  manifest.json
+  data/git/repository.bundle
+```
+
+The `git` manifest object records the relative bundle path, Git version, object format (`sha1` or `sha256`), sorted refs with direct and peeled object IDs, and symbolic or detached HEAD. The file table also records the bundle length and SHA-256. No absolute repository path, remote URL, credential, or local Git configuration is stored. Snapshot v2 remains readable without migration; v3 is currently reserved for Git bundle snapshots.
+
+Bundles contain objects reachable from refs under `refs/`, including branches, tags, remote-tracking refs, and custom refs that the installed Git advertises. HEAD is recorded separately. A detached HEAD is accepted only when its commit is reachable from a captured ref. Empty, shallow, partial-clone, linked-worktree, grafted, and alternate-object-store sources are rejected. Git LFS payloads, submodule repositories, unreachable objects, reflogs, uncommitted changes, untracked files, GitHub metadata, hooks, and local/global configuration are not captured.
+
 Only regular files are captured. Empty directories, permissions, ownership, timestamps, ACLs, sparse extents, hard-link identity, and Git-specific objects are not preserved. Source names that are not UTF-8 or not portable under the rules above are rejected.
 
-If the source root contains `.backupignore`, snapshot creation reads it as UTF-8, up to 1 MiB. Blank lines and lines beginning with `#` are ignored. Patterns support `*` and `?`; a trailing `/` limits a rule to directory names and excludes that directory tree. Patterns without `/` match names at any depth; patterns with `/` match relative paths from the source root. Negation rules are not supported. The `.backupignore` file itself is included in the snapshot.
+If the source root contains `.backupignore`, snapshot creation reads it as UTF-8, up to 1 MiB. It accepts at most 256 rules, each at most 4,096 bytes and 128 wildcards, with a total matching-work budget of 100 million estimated character operations. Blank lines and lines beginning with `#` are ignored. `?` matches one Unicode scalar; `*` matches any number of non-slash characters and `**` may cross slashes. A trailing `/` limits a rule to directories and excludes that directory tree. Patterns without `/` match a component at any depth; patterns with `/` are relative to the source root. Negation, absolute, character-class, brace, and backslash patterns are rejected. Windows path separators are normalized to `/` before matching. These rules are Git Vault's own bounded glob subset and are not compatible with gitignore. The `.backupignore` file itself is included in local snapshots. Restore never reads or applies `.backupignore`.
 
 ## Verification
 
 Verification validates the vault marker and directory structure, validates the complete manifest before opening any payload path, rejects links/reparse points in every path component, and checks each file's size and SHA-256. It also walks the data directory to find unlisted payloads. A missing file is reported as damage; malformed manifests and unsafe entries are errors. Unreadable files return an error and never yield a successful report. `VerifyReport::is_clean()` is true only after a complete walk with no damaged or extra files. An empty vault is not a successful verification.
+
+Git bundle snapshots receive the same complete manifest and payload verification; the CLI then runs system `git bundle verify` against an isolated empty repository and compares the advertised refs with the manifest. Git bundle verification requires the system Git executable.
 
 SHA-256 detects accidental changes but does not authenticate data. A local writer who can alter both a payload and its manifest can recompute hashes. No signature or encryption is provided.
 

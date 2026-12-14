@@ -16,6 +16,8 @@ const VAULT_FORMAT: &str = "git-vault-vault";
 const VAULT_VERSION: u32 = 1;
 const SNAPSHOT_FORMAT: &str = "git-vault-local-snapshot";
 const SNAPSHOT_VERSION: u32 = 2;
+const GIT_SNAPSHOT_FORMAT: &str = "git-vault-git-snapshot";
+const GIT_SNAPSHOT_VERSION: u32 = 3;
 const VAULT_META: &str = ".git-vault.json";
 const LOCK_FILE: &str = ".git-vault.lock";
 const MANIFEST: &str = "manifest.json";
@@ -27,6 +29,10 @@ const MAX_FILES: usize = 100_000;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_DEPTH: usize = 64;
 const MAX_DIRECTORY_ENTRIES: usize = 100_000;
+const MAX_IGNORE_RULES: usize = 256;
+const MAX_IGNORE_PATTERN_BYTES: usize = 4096;
+const MAX_IGNORE_WILDCARDS: usize = 128;
+const MAX_IGNORE_MATCH_COST: u64 = 100_000_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +52,41 @@ pub struct Manifest {
     pub created_at: String,
     pub source: Source,
     pub files: Vec<FileEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitSnapshotMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitSnapshotMetadata {
+    pub bundle_path: String,
+    pub git_version: String,
+    pub object_format: String,
+    pub refs: Vec<GitRef>,
+    pub head: GitHead,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitRef {
+    pub name: String,
+    pub object_id: String,
+    pub peeled_object_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHead {
+    pub symbolic_ref: Option<String>,
+    pub object_id: String,
+}
+
+#[derive(Debug)]
+pub struct VerifiedGitBundle {
+    pub path: PathBuf,
+    pub metadata: GitSnapshotMetadata,
+    pub size: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -87,6 +128,28 @@ pub enum PublicationState {
 pub struct SnapshotCreation {
     pub id: String,
     pub state: PublicationState,
+    pub durability_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreState {
+    DryRunReady,
+    Published,
+    PublishedWithUncertainDurability,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestorePoint {
+    AfterVerify,
+    BeforePublish,
+    AfterRenameBeforeSync,
+}
+
+#[derive(Debug)]
+pub struct RestoreResult {
+    pub files: usize,
+    pub bytes: u64,
+    pub state: RestoreState,
     pub durability_detail: Option<String>,
 }
 
@@ -153,7 +216,7 @@ struct LockRecord {
 }
 
 struct VaultLock {
-    path: PathBuf,
+    path: Option<PathBuf>,
     file: Option<File>,
 }
 
@@ -184,7 +247,7 @@ impl VaultLock {
                     return Err(Error::Io(error));
                 }
                 Ok(Self {
-                    path,
+                    path: Some(path),
                     file: Some(file),
                 })
             }
@@ -200,16 +263,30 @@ impl VaultLock {
         }
     }
 
-    fn release(mut self) -> io::Result<()> {
+    fn release(self) -> io::Result<()> {
+        self.release_with_hook(|_| {})
+    }
+
+    fn release_with_hook(mut self, after_unlink: impl FnOnce(&Path)) -> io::Result<()> {
         self.file.take();
-        fs::remove_file(&self.path)
+        // Clear ownership before unlinking. If another operation creates the same
+        // pathname after unlink, Drop must not remove that new operation's lock.
+        let path = self
+            .path
+            .take()
+            .ok_or_else(|| io::Error::other("operation lock was already released"))?;
+        fs::remove_file(&path)?;
+        after_unlink(&path);
+        Ok(())
     }
 }
 
 impl Drop for VaultLock {
     fn drop(&mut self) {
         self.file.take();
-        let _ = fs::remove_file(&self.path);
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -257,6 +334,139 @@ pub fn create_snapshot(source: &Path, vault: &Path) -> Result<SnapshotCreation> 
     create_snapshot_with_hook(source, vault, |_, _, _| Ok(()))
 }
 
+/// Store a self-contained Git bundle in snapshot schema v3. The caller validates
+/// the bundle from its staged location before the manifest is written.
+pub fn create_git_snapshot(
+    vault: &Path,
+    bundle_source: &Path,
+    metadata: GitSnapshotMetadata,
+    validate_bundle: impl FnOnce(&Path) -> std::result::Result<(), String>,
+) -> Result<SnapshotCreation> {
+    let root = validate_vault(vault)?;
+    let source_meta = fs::symlink_metadata(bundle_source)?;
+    if is_link_or_reparse(&source_meta)
+        || !source_meta.is_file()
+        || file_link_count(&source_meta) > 1
+    {
+        return Err(Error::Invalid(
+            "Git bundle source must be a regular single-link file".into(),
+        ));
+    }
+    validate_git_metadata(&metadata)?;
+    let id = Uuid::new_v4().to_string();
+    let lock = VaultLock::acquire(&root, &id)?;
+    let staging_root = root.join(STAGING_DIR);
+    let snapshots_root = root.join(SNAPSHOTS_DIR);
+    ensure_directory(&root, STAGING_DIR)?;
+    ensure_directory(&root, SNAPSHOTS_DIR)?;
+    let stage = staging_root.join(&id);
+    create_private_dir(&stage)?;
+    let data = stage.join(DATA_DIR);
+    create_private_dir(&data)?;
+
+    let prepared = (|| {
+        let git_dir = data.join("git");
+        create_private_dir(&git_dir)?;
+        let bundle_relative = "git/repository.bundle";
+        let bundle = git_dir.join("repository.bundle");
+        let file = copy_and_hash_file(bundle_source, &bundle, bundle_relative)?;
+        validate_bundle(&bundle).map_err(|detail| {
+            Error::Corrupt(format!("staged Git bundle failed verification: {detail}"))
+        })?;
+        let manifest = Manifest {
+            format: GIT_SNAPSHOT_FORMAT.into(),
+            schema_version: GIT_SNAPSHOT_VERSION,
+            snapshot_id: id.clone(),
+            created_at: now_rfc3339()?,
+            source: Source {
+                kind: "git-repository".into(),
+            },
+            files: vec![file],
+            git: Some(metadata),
+        };
+        validate_manifest(&manifest, &id)?;
+        let bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| Error::Invalid(format!("manifest serialization failed: {error}")))?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(Error::Invalid("manifest exceeds the size limit".into()));
+        }
+        write_new_private_file(&stage.join(MANIFEST), &bytes)?;
+        sync_tree_dirs(&stage)?;
+        sync_directory(&staging_root)?;
+        let report = verify_snapshot_dir(&stage, &id)?;
+        if !report.is_clean() {
+            return Err(Error::Corrupt(
+                "staged Git snapshot failed verification".into(),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        let _ = lock.release();
+        return Err(error);
+    }
+
+    let published = snapshots_root.join(&id);
+    rename_noreplace(&stage, &published)?;
+    let sync_result = sync_directory(&staging_root).and_then(|_| sync_directory(&snapshots_root));
+    let lock_result = lock.release();
+    let durability_detail = sync_result
+        .err()
+        .map(|error| error.to_string())
+        .or_else(|| {
+            lock_result.err().map(|error| {
+                format!("snapshot is published; operation lock cleanup failed: {error}")
+            })
+        });
+    Ok(SnapshotCreation {
+        id,
+        state: if durability_detail.is_some() {
+            PublicationState::PublishedWithUncertainDurability
+        } else {
+            PublicationState::Published
+        },
+        durability_detail,
+    })
+}
+
+fn copy_and_hash_file(source: &Path, target: &Path, relative_path: &str) -> Result<FileEntry> {
+    let mut input = File::open(source)?;
+    let before = input.metadata()?;
+    if file_link_count(&before) > 1 {
+        return Err(Error::Invalid("Git bundle source is hard-linked".into()));
+    }
+    let mut output = create_new_private_file(target)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let amount = input.read(&mut buffer)?;
+        if amount == 0 {
+            break;
+        }
+        output.write_all(&buffer[..amount])?;
+        hasher.update(&buffer[..amount]);
+        size = size
+            .checked_add(amount as u64)
+            .ok_or_else(|| Error::Invalid("Git bundle size overflow".into()))?;
+    }
+    output.sync_all()?;
+    let after = fs::symlink_metadata(source)?;
+    if is_link_or_reparse(&after)
+        || !after.is_file()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || size != after.len()
+    {
+        return Err(Error::Invalid("Git bundle changed while copying".into()));
+    }
+    Ok(FileEntry {
+        path: relative_path.into(),
+        size,
+        sha256: format!("{:x}", hasher.finalize()),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreatePoint {
     BeforeCopy,
@@ -297,7 +507,7 @@ fn create_snapshot_with_hook(
 
     let pre_publish = (|| {
         hook(CreatePoint::BeforeCopy, &stage, &data)?;
-        let ignore_rules = read_ignore_rules(&src)?;
+        let mut ignore_rules = read_ignore_rules(&src)?;
         let mut files = Vec::new();
         let mut visited_entries = 0usize;
         copy_tree(
@@ -305,7 +515,7 @@ fn create_snapshot_with_hook(
             &src,
             &data,
             &mut files,
-            &ignore_rules,
+            &mut ignore_rules,
             &mut visited_entries,
             0,
         )?;
@@ -324,6 +534,7 @@ fn create_snapshot_with_hook(
                 kind: "local-directory".into(),
             },
             files,
+            git: None,
         };
         validate_manifest(&manifest, &id)?;
         hook(CreatePoint::BeforeManifestWrite, &stage, &data)?;
@@ -437,6 +648,444 @@ pub fn verify(vault: &Path, selected: Option<&str>) -> Result<Vec<(String, Verif
     Ok(reports)
 }
 
+/// Restore a verified local snapshot into a new destination directory.
+/// The destination's parent must already exist; failures before publication preserve staging.
+pub fn restore_snapshot(
+    vault: &Path,
+    snapshot_id: &str,
+    destination: &Path,
+    dry_run: bool,
+) -> Result<RestoreResult> {
+    restore_snapshot_with_hook(vault, snapshot_id, destination, dry_run, |_, _, _| Ok(()))
+}
+
+fn restore_snapshot_with_hook(
+    vault: &Path,
+    snapshot_id: &str,
+    destination: &Path,
+    dry_run: bool,
+    mut hook: impl FnMut(RestorePoint, &Path, &Path) -> io::Result<()>,
+) -> Result<RestoreResult> {
+    if !is_safe_id(snapshot_id) {
+        return Err(Error::Invalid("invalid snapshot ID".into()));
+    }
+    let root = validate_vault(vault)?;
+    let snapshot = root.join(SNAPSHOTS_DIR).join(snapshot_id);
+    match fs::symlink_metadata(&snapshot) {
+        Ok(metadata) if !is_link_or_reparse(&metadata) && metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(Error::Corrupt(
+                "snapshot path is not a real directory".into(),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::SnapshotNotFound(snapshot_id.to_owned()));
+        }
+        Err(error) => return Err(Error::Io(error)),
+    }
+
+    let initial_report = verify_snapshot_dir(&snapshot, snapshot_id)?;
+    if !initial_report.is_clean() {
+        return Err(Error::Corrupt(format!(
+            "snapshot verification failed (checked {}, damaged {}, extra {})",
+            initial_report.checked,
+            initial_report.damaged.len(),
+            initial_report.extra.len()
+        )));
+    }
+    hook(RestorePoint::AfterVerify, &snapshot, destination)?;
+    // Read and validate again after the full verify. Every payload is then hashed
+    // while copying, so a change between verification and restore cannot pass silently.
+    let manifest = read_snapshot_manifest(&snapshot, snapshot_id)?;
+    if manifest.git.is_some() {
+        return Err(Error::Invalid(
+            "Git bundle snapshots must be restored with the Git restore command".into(),
+        ));
+    }
+    let resolved_destination = resolve_new_destination(destination)?;
+    if resolved_destination.starts_with(&root) || root.starts_with(&resolved_destination) {
+        return Err(Error::Invalid(
+            "destination and vault must not contain one another".into(),
+        ));
+    }
+    let total_bytes = manifest.files.iter().try_fold(0u64, |total, file| {
+        total
+            .checked_add(file.size)
+            .ok_or_else(|| Error::Corrupt("snapshot total size overflow".into()))
+    })?;
+    let files = manifest.files.len();
+    if dry_run {
+        return Ok(RestoreResult {
+            files,
+            bytes: total_bytes,
+            state: RestoreState::DryRunReady,
+            durability_detail: None,
+        });
+    }
+
+    let parent = resolved_destination
+        .parent()
+        .ok_or_else(|| Error::Invalid("destination must have a parent directory".into()))?;
+    let name = resolved_destination
+        .file_name()
+        .ok_or_else(|| Error::Invalid("destination must name a directory".into()))?
+        .to_string_lossy();
+    let stage = parent.join(format!(".{name}.git-vault-restore-{}", Uuid::new_v4()));
+    create_private_dir(&stage)?;
+    let data = snapshot.join(DATA_DIR);
+    for entry in &manifest.files {
+        restore_file(&data, &stage, entry)?;
+    }
+    verify_restored_tree(&stage, &manifest.files)?;
+    hook(RestorePoint::BeforePublish, &stage, &resolved_destination)?;
+    sync_tree_dirs(&stage)?;
+    sync_directory(parent)?;
+    match rename_noreplace(&stage, &resolved_destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(Error::Invalid(
+                "destination was created concurrently; no data was overwritten".into(),
+            ));
+        }
+        Err(error) => return Err(Error::Io(error)),
+    }
+    let durability_detail = hook(
+        RestorePoint::AfterRenameBeforeSync,
+        &stage,
+        &resolved_destination,
+    )
+    .and_then(|_| sync_directory(parent))
+    .err()
+    .map(|error| error.to_string());
+    Ok(RestoreResult {
+        files,
+        bytes: total_bytes,
+        state: if durability_detail.is_some() {
+            RestoreState::PublishedWithUncertainDurability
+        } else {
+            RestoreState::Published
+        },
+        durability_detail,
+    })
+}
+
+fn read_snapshot_manifest(dir: &Path, expected_id: &str) -> Result<Manifest> {
+    let path = dir.join(MANIFEST);
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| Error::Corrupt(format!("manifest unavailable: {error}")))?;
+    if is_link_or_reparse(&metadata) || !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::Corrupt(
+            "manifest is unsafe or exceeds its size limit".into(),
+        ));
+    }
+    let raw = read_limited(&path, MAX_MANIFEST_BYTES)
+        .map_err(|error| Error::Corrupt(format!("manifest unreadable: {error}")))?;
+    let manifest: Manifest = serde_json::from_slice(&raw)
+        .map_err(|error| Error::Corrupt(format!("invalid manifest JSON: {error}")))?;
+    validate_manifest(&manifest, expected_id)?;
+    Ok(manifest)
+}
+
+fn resolve_new_destination(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let parent = normalized
+        .parent()
+        .ok_or_else(|| Error::Invalid("destination must have a parent directory".into()))?;
+    let name = normalized
+        .file_name()
+        .ok_or_else(|| Error::Invalid("destination must name a directory".into()))?;
+    let portable_name = name
+        .to_str()
+        .ok_or_else(|| Error::Invalid("destination name must be Unicode".into()))?;
+    validate_manifest_path(portable_name)
+        .map_err(|error| Error::Invalid(format!("unsupported destination name: {error}")))?;
+    let mut prefix = PathBuf::new();
+    for component in parent.components() {
+        prefix.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&prefix)?;
+        if is_link_or_reparse(&metadata) && !is_trusted_platform_path_alias(&prefix)? {
+            return Err(Error::Invalid(format!(
+                "destination parent contains a symbolic link or reparse point: {}",
+                prefix.display()
+            )));
+        }
+    }
+    let resolved_parent = parent.canonicalize()?;
+    if !resolved_parent.is_dir() {
+        return Err(Error::Invalid(
+            "destination parent is not a directory".into(),
+        ));
+    }
+    let destination = resolved_parent.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => Err(Error::Invalid(
+            "destination already exists; restore never overwrites".into(),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(destination),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn is_trusted_platform_path_alias(path: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if path == Path::new("/var") || path == Path::new("/tmp") {
+            return Ok(true);
+        }
+    }
+    let _ = path;
+    Ok(false)
+}
+
+fn restore_file(source_root: &Path, destination_root: &Path, entry: &FileEntry) -> Result<()> {
+    let relative = entry.path.split('/').collect::<PathBuf>();
+    let source = source_root.join(&relative);
+    let metadata = check_regular_path(source_root, &source)
+        .map_err(|error| Error::Corrupt(format!("unsafe snapshot file {}: {error}", entry.path)))?;
+    let before = metadata;
+    let mut input = File::open(&source)?;
+    let mut parent = destination_root.to_path_buf();
+    if let Some(relative_parent) = relative.parent() {
+        for component in relative_parent.components() {
+            let Component::Normal(part) = component else {
+                return Err(Error::Corrupt("unsafe restore path component".into()));
+            };
+            parent.push(part);
+            match fs::symlink_metadata(&parent) {
+                Ok(metadata) if is_link_or_reparse(&metadata) || !metadata.is_dir() => {
+                    return Err(Error::Invalid("unsafe restore staging directory".into()));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    create_private_dir(&parent)?
+                }
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+    }
+    let filename = relative
+        .file_name()
+        .ok_or_else(|| Error::Corrupt("empty restore path".into()))?;
+    let output_path = parent.join(filename);
+    let mut output = create_new_private_file(&output_path)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let amount = input.read(&mut buffer)?;
+        if amount == 0 {
+            break;
+        }
+        output.write_all(&buffer[..amount])?;
+        hasher.update(&buffer[..amount]);
+        size = size
+            .checked_add(amount as u64)
+            .ok_or_else(|| Error::Corrupt("restored file size overflow".into()))?;
+    }
+    output.sync_all()?;
+    let after = fs::symlink_metadata(&source)?;
+    let digest = format!("{:x}", hasher.finalize());
+    if is_link_or_reparse(&after)
+        || !after.is_file()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || size != entry.size
+        || !digest.eq_ignore_ascii_case(&entry.sha256)
+    {
+        return Err(Error::Corrupt(format!(
+            "snapshot file changed or failed hash verification during restore: {}",
+            entry.path
+        )));
+    }
+    Ok(())
+}
+
+fn verify_restored_tree(root: &Path, entries: &[FileEntry]) -> Result<()> {
+    let mut expected = BTreeSet::new();
+    for entry in entries {
+        let path = root.join(entry.path.split('/').collect::<PathBuf>());
+        let metadata = check_regular_path(root, &path).map_err(|error| {
+            Error::Corrupt(format!("restored file {} is unsafe: {error}", entry.path))
+        })?;
+        if metadata.len() != entry.size {
+            return Err(Error::Corrupt(format!(
+                "restored file size mismatch: {}",
+                entry.path
+            )));
+        }
+        let (size, hash) = hash_file(&path)?;
+        if size != entry.size || !hash.eq_ignore_ascii_case(&entry.sha256) {
+            return Err(Error::Corrupt(format!(
+                "restored file hash mismatch: {}",
+                entry.path
+            )));
+        }
+        expected.insert(entry.path.clone());
+    }
+    let mut actual = Vec::new();
+    let mut visited = 0;
+    collect_files(root, root, &mut actual, &mut visited, 0)?;
+    if actual.len() != expected.len() || actual.iter().any(|path| !expected.contains(path)) {
+        return Err(Error::Corrupt(
+            "restored staging tree differs from the manifest".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn verified_git_bundle(vault: &Path, snapshot_id: &str) -> Result<Option<VerifiedGitBundle>> {
+    if !is_safe_id(snapshot_id) {
+        return Err(Error::Invalid("invalid snapshot ID".into()));
+    }
+    let root = validate_vault(vault)?;
+    let snapshot = root.join(SNAPSHOTS_DIR).join(snapshot_id);
+    match fs::symlink_metadata(&snapshot) {
+        Ok(metadata) if !is_link_or_reparse(&metadata) && metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(Error::Corrupt(
+                "snapshot path is not a real directory".into(),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::SnapshotNotFound(snapshot_id.to_owned()));
+        }
+        Err(error) => return Err(Error::Io(error)),
+    }
+    let report = verify_snapshot_dir(&snapshot, snapshot_id)?;
+    if !report.is_clean() {
+        return Err(Error::Corrupt(
+            "Git snapshot has damaged or unexpected files".into(),
+        ));
+    }
+    let manifest = read_snapshot_manifest(&snapshot, snapshot_id)?;
+    let Some(metadata) = manifest.git else {
+        return Ok(None);
+    };
+    let Some(bundle_file) = manifest
+        .files
+        .iter()
+        .find(|entry| entry.path == metadata.bundle_path)
+    else {
+        return Err(Error::Corrupt(
+            "Git bundle manifest entry is missing".into(),
+        ));
+    };
+    Ok(Some({
+        VerifiedGitBundle {
+            path: snapshot
+                .join(DATA_DIR)
+                .join(metadata.bundle_path.split('/').collect::<PathBuf>()),
+            metadata,
+            size: bundle_file.size,
+            sha256: bundle_file.sha256.clone(),
+        }
+    }))
+}
+
+/// Validate a destination for a restore without changing the filesystem.
+pub fn prepare_restore_destination(destination: &Path) -> Result<PathBuf> {
+    resolve_new_destination(destination)
+}
+
+pub fn prepare_restore_destination_for_vault(vault: &Path, destination: &Path) -> Result<PathBuf> {
+    let root = validate_vault(vault)?;
+    let resolved = resolve_new_destination(destination)?;
+    if resolved.starts_with(&root) || root.starts_with(&resolved) {
+        return Err(Error::Invalid(
+            "destination and vault must not contain one another".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Create a unique sibling directory for a new restore operation.
+pub fn create_restore_staging(destination: &Path) -> Result<PathBuf> {
+    let resolved = resolve_new_destination(destination)?;
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| Error::Invalid("destination must have a parent directory".into()))?;
+    let name = resolved
+        .file_name()
+        .ok_or_else(|| Error::Invalid("destination must name a directory".into()))?
+        .to_string_lossy();
+    let stage = parent.join(format!(".{name}.git-vault-restore-{}", Uuid::new_v4()));
+    create_private_dir(&stage)?;
+    Ok(stage)
+}
+
+/// Publish a prepared restore directory next to its absent destination using no-replace semantics.
+pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<RestoreState> {
+    let resolved_destination = resolve_new_destination(destination)?;
+    let stage_metadata = fs::symlink_metadata(staging)?;
+    if is_link_or_reparse(&stage_metadata) || !stage_metadata.is_dir() {
+        return Err(Error::Invalid(
+            "restore staging path must be a real directory".into(),
+        ));
+    }
+    let resolved_stage = staging.canonicalize()?;
+    let parent = resolved_destination
+        .parent()
+        .ok_or_else(|| Error::Invalid("destination must have a parent directory".into()))?;
+    if resolved_stage.parent() != Some(parent) {
+        return Err(Error::Invalid(
+            "restore staging directory must be a sibling of the destination".into(),
+        ));
+    }
+    sync_tree_all(&resolved_stage)?;
+    sync_directory(parent)?;
+    match rename_noreplace(&resolved_stage, &resolved_destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(Error::Invalid(
+                "destination was created concurrently; no data was overwritten".into(),
+            ));
+        }
+        Err(error) => return Err(Error::Io(error)),
+    }
+    if sync_directory(parent).is_err() {
+        Ok(RestoreState::PublishedWithUncertainDurability)
+    } else {
+        Ok(RestoreState::Published)
+    }
+}
+
+fn sync_tree_all(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_link_or_reparse(&metadata) {
+            return Err(Error::Corrupt("link found in restore staging tree".into()));
+        }
+        if metadata.is_dir() {
+            sync_tree_all(&path)?;
+        } else if metadata.is_file() {
+            File::open(path)?.sync_all()?;
+        } else {
+            return Err(Error::Corrupt(
+                "unsupported file in restore staging tree".into(),
+            ));
+        }
+    }
+    sync_directory(root)?;
+    Ok(())
+}
+
 fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
     let dir_meta = fs::symlink_metadata(dir)?;
     if is_link_or_reparse(&dir_meta) || !dir_meta.is_dir() {
@@ -516,11 +1165,20 @@ fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
 }
 
 fn validate_manifest(manifest: &Manifest, expected_id: &str) -> Result<()> {
-    if manifest.format != SNAPSHOT_FORMAT || manifest.schema_version != SNAPSHOT_VERSION {
-        return Err(Error::Corrupt(format!(
-            "unsupported snapshot format/version: {}/{} (expected {SNAPSHOT_FORMAT}/{SNAPSHOT_VERSION}; legacy snapshots are not migrated automatically)",
-            manifest.format, manifest.schema_version
-        )));
+    match (
+        manifest.schema_version,
+        manifest.format.as_str(),
+        manifest.source.kind.as_str(),
+    ) {
+        (SNAPSHOT_VERSION, SNAPSHOT_FORMAT, "local-directory") if manifest.git.is_none() => {}
+        (GIT_SNAPSHOT_VERSION, GIT_SNAPSHOT_FORMAT, "git-repository") if manifest.git.is_some() => {
+        }
+        _ => {
+            return Err(Error::Corrupt(format!(
+                "unsupported or inconsistent snapshot format/version/source: {}/{}/{}",
+                manifest.format, manifest.schema_version, manifest.source.kind
+            )));
+        }
     }
     if !is_safe_id(&manifest.snapshot_id) || manifest.snapshot_id != expected_id {
         return Err(Error::Corrupt(
@@ -529,9 +1187,6 @@ fn validate_manifest(manifest: &Manifest, expected_id: &str) -> Result<()> {
     }
     validate_utc_timestamp(&manifest.created_at)
         .map_err(|e| Error::Corrupt(format!("invalid created_at timestamp: {e}")))?;
-    if manifest.source.kind != "local-directory" {
-        return Err(Error::Corrupt("unsupported source kind".into()));
-    }
     if manifest.files.len() > MAX_FILES {
         return Err(Error::Corrupt(format!(
             "manifest exceeds {MAX_FILES} file entries"
@@ -573,6 +1228,80 @@ fn validate_manifest(manifest: &Manifest, expected_id: &str) -> Result<()> {
                     "manifest file path conflicts with a parent path: {prefix}"
                 )));
             }
+        }
+    }
+    if let Some(git) = &manifest.git {
+        validate_git_metadata(git)?;
+        if !manifest
+            .files
+            .iter()
+            .any(|entry| entry.path == git.bundle_path)
+        {
+            return Err(Error::Corrupt(
+                "Git bundle is not declared in the file manifest".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_git_metadata(metadata: &GitSnapshotMetadata) -> Result<()> {
+    if metadata.bundle_path != "git/repository.bundle" {
+        return Err(Error::Corrupt(
+            "unsupported Git bundle path in manifest".into(),
+        ));
+    }
+    if metadata.git_version.is_empty()
+        || metadata.git_version.len() > 512
+        || metadata.git_version.chars().any(char::is_control)
+    {
+        return Err(Error::Corrupt("invalid Git version metadata".into()));
+    }
+    let oid_len = match metadata.object_format.as_str() {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return Err(Error::Corrupt("unsupported Git object format".into())),
+    };
+    let valid_oid =
+        |oid: &str| oid.len() == oid_len && oid.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if metadata.refs.is_empty() || metadata.refs.len() > MAX_FILES {
+        return Err(Error::Corrupt(
+            "Git snapshot has no refs or too many refs".into(),
+        ));
+    }
+    let mut previous = None::<&str>;
+    let mut refs = BTreeSet::new();
+    for reference in &metadata.refs {
+        if !reference.name.starts_with("refs/")
+            || reference
+                .name
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            || reference.name.contains("..")
+            || reference.name.contains("//")
+            || reference.name.contains("@{")
+            || reference.name.ends_with('/')
+            || reference.name.ends_with('.')
+            || !valid_oid(&reference.object_id)
+            || reference
+                .peeled_object_id
+                .as_deref()
+                .is_some_and(|oid| !valid_oid(oid))
+            || !refs.insert(reference.name.as_str())
+            || previous.is_some_and(|prior| prior >= reference.name.as_str())
+        {
+            return Err(Error::Corrupt(
+                "invalid or non-canonical Git ref metadata".into(),
+            ));
+        }
+        previous = Some(&reference.name);
+    }
+    if !valid_oid(&metadata.head.object_id) {
+        return Err(Error::Corrupt("invalid Git HEAD object ID".into()));
+    }
+    if let Some(symbolic_ref) = &metadata.head.symbolic_ref {
+        if !symbolic_ref.starts_with("refs/heads/") || !refs.contains(symbolic_ref.as_str()) {
+            return Err(Error::Corrupt("invalid symbolic Git HEAD metadata".into()));
         }
     }
     Ok(())
@@ -765,7 +1494,7 @@ fn copy_tree(
     current: &Path,
     destination: &Path,
     files: &mut Vec<FileEntry>,
-    ignore_rules: &[String],
+    ignore_rules: &mut IgnoreRules,
     visited_entries: &mut usize,
     depth: usize,
 ) -> Result<()> {
@@ -799,7 +1528,7 @@ fn copy_tree(
             .strip_prefix(root)
             .map_err(|_| Error::Invalid("source path escaped root".into()))?;
         let is_directory = metadata.is_dir() && !is_link_or_reparse(&metadata);
-        if is_ignored(relative, is_directory, ignore_rules) {
+        if is_ignored(relative, is_directory, ignore_rules)? {
             continue;
         }
         if is_link_or_reparse(&metadata) {
@@ -882,10 +1611,18 @@ fn copy_tree(
     Ok(())
 }
 
-fn read_ignore_rules(root: &Path) -> Result<Vec<String>> {
+struct IgnoreRules {
+    patterns: Vec<String>,
+    evaluated_cost: u64,
+}
+
+fn read_ignore_rules(root: &Path) -> Result<IgnoreRules> {
     let path = root.join(".backupignore");
     match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(IgnoreRules {
+            patterns: Vec::new(),
+            evaluated_cost: 0,
+        }),
         Err(error) => Err(Error::Io(error)),
         Ok(metadata) if is_link_or_reparse(&metadata) || !metadata.is_file() => Err(
             Error::Invalid(".backupignore must be a regular non-symlink file".into()),
@@ -896,61 +1633,129 @@ fn read_ignore_rules(root: &Path) -> Result<Vec<String>> {
         Ok(_) => {
             let content = fs::read_to_string(path)
                 .map_err(|e| Error::Invalid(format!(".backupignore must be UTF-8: {e}")))?;
-            Ok(content
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(str::to_owned)
-                .collect())
+            let mut patterns = Vec::new();
+            for (index, line) in content.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                validate_ignore_pattern(line).map_err(|detail| {
+                    Error::Invalid(format!(
+                        "unsupported .backupignore rule at line {}: {detail}",
+                        index + 1
+                    ))
+                })?;
+                patterns.push(line.to_owned());
+                if patterns.len() > MAX_IGNORE_RULES {
+                    return Err(Error::Invalid(format!(
+                        ".backupignore exceeds the {MAX_IGNORE_RULES}-rule limit"
+                    )));
+                }
+            }
+            Ok(IgnoreRules {
+                patterns,
+                evaluated_cost: 0,
+            })
         }
     }
 }
 
-fn is_ignored(path: &Path, is_directory: bool, rules: &[String]) -> bool {
+fn validate_ignore_pattern(pattern: &str) -> std::result::Result<(), &'static str> {
+    if pattern.len() > MAX_IGNORE_PATTERN_BYTES {
+        return Err("pattern is longer than 4,096 bytes");
+    }
+    if pattern.starts_with('/') || pattern.starts_with('!') {
+        return Err("absolute and negation patterns are not supported");
+    }
+    if pattern.contains(['\\', '[', ']', '{', '}', '\0']) {
+        return Err("only `*`, `?`, `/`, and literal characters are supported");
+    }
+    let path_pattern = pattern.trim_end_matches('/');
+    if path_pattern.is_empty()
+        || path_pattern
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err("empty, `.` and `..` path components are not supported");
+    }
+    if pattern.chars().filter(|ch| matches!(ch, '*' | '?')).count() > MAX_IGNORE_WILDCARDS {
+        return Err("pattern contains more than 128 wildcards");
+    }
+    Ok(())
+}
+
+fn is_ignored(path: &Path, is_directory: bool, rules: &mut IgnoreRules) -> Result<bool> {
     let Some(relative) = path
         .to_str()
         .map(|s| s.replace(std::path::MAIN_SEPARATOR, "/"))
     else {
-        return false;
+        return Ok(false);
     };
-    rules.iter().any(|rule| {
+    for rule in &rules.patterns {
         let directory_only = rule.ends_with('/');
         if directory_only && !is_directory {
-            return false;
+            continue;
         }
         let pattern = rule.trim_end_matches('/');
-        if pattern.contains('/') {
-            glob_matches(pattern.as_bytes(), relative.as_bytes())
-        } else {
-            relative
-                .split('/')
-                .any(|component| glob_matches(pattern.as_bytes(), component.as_bytes()))
+        let cost = (pattern.chars().count() as u64)
+            .saturating_mul(relative.chars().count() as u64)
+            .max(1);
+        rules.evaluated_cost = rules.evaluated_cost.saturating_add(cost);
+        if rules.evaluated_cost > MAX_IGNORE_MATCH_COST {
+            return Err(Error::Invalid(format!(
+                ".backupignore matching exceeds the {MAX_IGNORE_MATCH_COST} operation budget"
+            )));
         }
-    })
+        if pattern.contains('/') {
+            if glob_matches(pattern, &relative) {
+                return Ok(true);
+            }
+        } else if relative
+            .rsplit('/')
+            .next()
+            .is_some_and(|component| glob_matches(pattern, component))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-fn glob_matches(pattern: &[u8], value: &[u8]) -> bool {
-    let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
-    while v < value.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
-            p += 1;
-            v += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
-            star = Some(p);
-            p += 1;
-            retry = v;
-        } else if let Some(star_position) = star {
-            p = star_position + 1;
-            retry += 1;
-            v = retry;
-        } else {
-            return false;
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    fn match_at(
+        pattern: &[char],
+        value: &[char],
+        memo: &mut [Vec<Option<bool>>],
+        p: usize,
+        v: usize,
+    ) -> bool {
+        if let Some(result) = memo[p][v] {
+            return result;
         }
+        let result = if p == pattern.len() {
+            v == value.len()
+        } else if pattern[p] == '*' {
+            let globstar = pattern.get(p + 1) == Some(&'*');
+            let next_pattern = p + if globstar { 2 } else { 1 };
+            match_at(pattern, value, memo, next_pattern, v)
+                || (v < value.len()
+                    && (globstar || value[v] != '/')
+                    && match_at(pattern, value, memo, p, v + 1))
+        } else if v < value.len()
+            && (pattern[p] == '?' && value[v] != '/' || pattern[p] == value[v])
+        {
+            match_at(pattern, value, memo, p + 1, v + 1)
+        } else {
+            false
+        };
+        memo[p][v] = Some(result);
+        result
     }
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    p == pattern.len()
+
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    let value = value.chars().collect::<Vec<_>>();
+    let mut memo = vec![vec![None; value.len() + 1]; pattern.len() + 1];
+    match_at(&pattern, &value, &mut memo, 0, 0)
 }
 
 fn check_regular_path(root: &Path, path: &Path) -> io::Result<fs::Metadata> {
@@ -1561,6 +2366,7 @@ mod tests {
                     sha256: hash.into(),
                 })
                 .collect(),
+            git: None,
         };
         assert!(validate_manifest(&manifest("2026-02-31T00:00:00Z", vec![]), &id).is_err());
         assert!(
@@ -1655,6 +2461,7 @@ mod tests {
                     size: 6,
                     sha256: format!("{:x}", Sha256::digest(b"secret")),
                 }],
+                git: None,
             };
             let bytes = serde_json::to_vec(&m).unwrap();
             fs::write(snapshot.join(MANIFEST), bytes).unwrap();
@@ -1791,6 +2598,26 @@ mod tests {
     }
 
     #[test]
+    fn releasing_lock_does_not_remove_a_replacement_lock_in_drop() {
+        let temp = tempdir().unwrap();
+        let lock_path = temp.path().join(LOCK_FILE);
+        let lock = VaultLock::acquire(temp.path(), "first-operation").unwrap();
+
+        lock.release_with_hook(|path| {
+            let mut replacement = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            replacement.write_all(b"second-operation").unwrap();
+            replacement.sync_all().unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(&lock_path).unwrap(), b"second-operation");
+    }
+
+    #[test]
     fn source_vault_overlap_is_rejected_without_mutating_source() {
         let temp = tempdir().unwrap();
         let source = temp.path().join("source");
@@ -1811,5 +2638,215 @@ mod tests {
         let report = verify(&vault, Some(&id)).unwrap().remove(0).1;
         assert!(report.is_clean());
         assert_eq!(report.checked, 2);
+    }
+
+    #[test]
+    fn backupignore_matches_unicode_wildcards_and_nested_directory_patterns() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        fs::create_dir_all(source.join("nested/cache/deeper")).unwrap();
+        fs::write(source.join("nested/cache/deeper/hidden"), "skip").unwrap();
+        fs::write(source.join("é.tmp"), "skip").unwrap();
+        fs::write(source.join("notes.log"), "skip").unwrap();
+        fs::write(source.join("ab.tmp"), "keep").unwrap();
+        fs::write(
+            source.join(".backupignore"),
+            "nested/cache/\n?.tmp\n*.log\n",
+        )
+        .unwrap();
+        let id = create(&source, &vault);
+        let snapshot_data = vault.join(SNAPSHOTS_DIR).join(&id).join(DATA_DIR);
+        assert!(!snapshot_data.join("nested/cache").exists());
+        assert!(!snapshot_data.join("é.tmp").exists());
+        assert!(!snapshot_data.join("notes.log").exists());
+        assert_eq!(fs::read(snapshot_data.join("ab.tmp")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn unsupported_backupignore_rules_and_excessive_rule_counts_are_rejected() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        fs::write(source.join(".backupignore"), "!important.txt\n").unwrap();
+        assert!(matches!(
+            create_snapshot(&source, &vault),
+            Err(Error::Invalid(_))
+        ));
+
+        let too_many = std::iter::repeat_n("*.tmp", MAX_IGNORE_RULES + 1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(source.join(".backupignore"), too_many).unwrap();
+        assert!(matches!(
+            create_snapshot(&source, &vault),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn restore_recreates_declared_files_and_user_manifest_filename() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        fs::create_dir_all(source.join("вложенный каталог")).unwrap();
+        fs::write(source.join("manifest.json"), "user manifest").unwrap();
+        fs::write(source.join("вложенный каталог/файл.txt"), "данные").unwrap();
+        let id = create(&source, &vault);
+        let destination = temp.path().join("restored");
+        let result = restore_snapshot(&vault, &id, &destination, false).unwrap();
+        assert_eq!(result.state, RestoreState::Published);
+        assert_eq!(result.files, 2);
+        assert_eq!(
+            fs::read(destination.join("manifest.json")).unwrap(),
+            b"user manifest"
+        );
+        assert_eq!(
+            fs::read(destination.join("вложенный каталог/файл.txt")).unwrap(),
+            "данные".as_bytes()
+        );
+        assert!(verify(&vault, Some(&id)).unwrap()[0].1.is_clean());
+    }
+
+    #[test]
+    fn restore_empty_snapshot_and_dry_run_do_not_create_destination() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        let id = create(&source, &vault);
+        let destination = temp.path().join("dry-run-destination");
+        let result = restore_snapshot(&vault, &id, &destination, true).unwrap();
+        assert_eq!(result.state, RestoreState::DryRunReady);
+        assert_eq!(result.files, 0);
+        assert!(!destination.exists());
+        let result = restore_snapshot(&vault, &id, &destination, false).unwrap();
+        assert_eq!(result.state, RestoreState::Published);
+        assert!(destination.is_dir());
+        assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restore_rejects_existing_destination_and_vault_overlap() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        fs::write(source.join("file"), "content").unwrap();
+        let id = create(&source, &vault);
+        let existing = temp.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("keep"), "keep").unwrap();
+        assert!(matches!(
+            restore_snapshot(&vault, &id, &existing, false),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(fs::read(existing.join("keep")).unwrap(), b"keep");
+        assert!(matches!(
+            restore_snapshot(&vault, &id, &vault.join("inside"), true),
+            Err(Error::Invalid(_))
+        ));
+        assert!(!vault.join("inside").exists());
+    }
+
+    #[test]
+    fn restore_rejects_corruption_and_rechecks_payload_during_copy() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        fs::write(source.join("file"), "original").unwrap();
+        let id = create(&source, &vault);
+        let data_file = vault
+            .join(SNAPSHOTS_DIR)
+            .join(&id)
+            .join(DATA_DIR)
+            .join("file");
+        let destination = temp.path().join("restored");
+        fs::write(&data_file, "damaged").unwrap();
+        assert!(matches!(
+            restore_snapshot(&vault, &id, &destination, false),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(!destination.exists());
+
+        fs::write(&data_file, "original").unwrap();
+        let result =
+            restore_snapshot_with_hook(&vault, &id, &destination, false, |point, snapshot, _| {
+                if point == RestorePoint::AfterVerify {
+                    fs::write(snapshot.join(DATA_DIR).join("file"), "changed!")?;
+                }
+                Ok(())
+            });
+        assert!(matches!(result, Err(Error::Corrupt(_))));
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn restore_dry_run_rejects_symlink_parent_without_writing() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let temp = tempdir().unwrap();
+            let (source, vault) = initialized(temp.path());
+            let id = create(&source, &vault);
+            let real_parent = temp.path().join("real-parent");
+            fs::create_dir(&real_parent).unwrap();
+            let linked_parent = temp.path().join("linked-parent");
+            symlink(&real_parent, &linked_parent).unwrap();
+            assert!(matches!(
+                restore_snapshot(&vault, &id, &linked_parent.join("dest"), true),
+                Err(Error::Invalid(_))
+            ));
+            assert_eq!(fs::read_dir(&real_parent).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn restore_preserves_staging_on_prepublication_error_and_reports_postpublication_uncertainty() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        fs::write(source.join("file"), "content").unwrap();
+        let id = create(&source, &vault);
+        let destination = temp.path().join("restore-failed");
+        let failure =
+            restore_snapshot_with_hook(&vault, &id, &destination, false, |point, _, _| {
+                if point == RestorePoint::BeforePublish {
+                    return Err(io::Error::other("injected pre-publication failure"));
+                }
+                Ok(())
+            });
+        assert!(failure.is_err());
+        assert!(!destination.exists());
+        assert!(fs::read_dir(temp.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".restore-failed.git-vault-restore-")
+        }));
+
+        let published = temp.path().join("restore-uncertain");
+        let result = restore_snapshot_with_hook(&vault, &id, &published, false, |point, _, _| {
+            if point == RestorePoint::AfterRenameBeforeSync {
+                return Err(io::Error::other("injected post-publication sync failure"));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(result.state, RestoreState::PublishedWithUncertainDurability);
+        assert!(published.is_dir());
+    }
+
+    #[test]
+    fn restore_does_not_replace_destination_created_concurrently() {
+        let temp = tempdir().unwrap();
+        let (source, vault) = initialized(temp.path());
+        let id = create(&source, &vault);
+        let destination = temp.path().join("raced-destination");
+        let result =
+            restore_snapshot_with_hook(&vault, &id, &destination, false, |point, _, dest| {
+                if point == RestorePoint::BeforePublish {
+                    fs::create_dir(dest)?;
+                    fs::write(dest.join("keep"), "other operation")?;
+                }
+                Ok(())
+            });
+        assert!(matches!(result, Err(Error::Invalid(_))));
+        assert_eq!(
+            fs::read(destination.join("keep")).unwrap(),
+            b"other operation"
+        );
     }
 }

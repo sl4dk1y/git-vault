@@ -229,6 +229,7 @@ name = "git-vault-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "git-vault-git",
  "git-vault-storage",
  "tempfile",
 ]
@@ -242,6 +243,16 @@ name = "git-vault-forgejo"
 version = "0.1.0"
 dependencies = [
  "git-vault-core",
+]
+
+[[package]]
+name = "git-vault-git"
+version = "0.1.0"
+dependencies = [
+ "git-vault-storage",
+ "sha2",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

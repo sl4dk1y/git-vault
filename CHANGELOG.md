@@ -4,10 +4,13 @@ All notable changes are recorded here. This project has not made a release.
 
 ## Unreleased
 
+- Added local snapshot restore with verify-before-copy, copy-time SHA-256 checks, sibling staging, dry-run, and no-replace publication.
+- Added `git-vault-git` for offline system-Git bundle backup and bare mirror restore, with format-3 Git metadata and ref/HEAD/fsck verification.
+- Fixed a VaultLock release/Drop race and bounded `.backupignore` rule parsing and matching; wildcard matching treats `?` as one Unicode scalar.
 - Added explicit vault initialization, snapshot format version 2, local directory capture, SHA-256 verification, no-clobber publication, and active/stale operation reporting.
 - Hardened manifest validation, symlink/reparse traversal, path portability, file-count/size bounds, private Unix permissions, and source-path privacy.
 - Replaced manual CLI parsing with clap and added CLI integration plus storage regression tests.
 - Added `.gitignore`, audit findings, updated threat model, and ADRs for publication, schema versioning, and CLI parsing.
-- GitHub/Forgejo provider integrations, Git bundle capture, restore, and synchronization remain unimplemented.
+- GitHub/Forgejo provider integrations and synchronization remain unimplemented.
 - Added initial Rust workspace and cross-platform CI workflow.
 - Added research, requirements, architecture, backup format, API capability, threat model, and project governance documents.

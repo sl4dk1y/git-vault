@@ -6,6 +6,10 @@
 - Keep storage formats explicit and versioned. Validate manifests before opening payload paths.
 - Never treat a successful `Result` as proof of verification unless a complete check ran and the report is clean.
 - Preserve staging and user data on errors; do not auto-delete or rewrite existing snapshots.
+- Restore only into an absent destination. Verify the complete snapshot before restore, re-check hashes while copying, and publish with no-replace semantics.
+- Invoke system Git with argument arrays through `git-vault-git`; do not use a shell, network transport, hooks, global config, or real user repositories in tests.
+- Git bundle snapshots use format 3; retain read and verification support for existing local format 2 snapshots.
+- `.backupignore` is a bounded Git Vault glob subset, not gitignore. Do not apply it to restore.
 - Add dependencies only for implemented behavior and record the reason in `docs/ARCHITECTURE.md`.
 - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, and `cargo build --workspace --locked` before reporting completion.
 - Audit platform-specific behavior; do not claim a platform was tested unless it was run there.
