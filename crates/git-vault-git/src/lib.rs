@@ -600,6 +600,10 @@ impl GitContext {
 
     fn run(&self, cwd: &Path, args: Vec<OsString>) -> Result<CommandOutput> {
         let path = env::var_os("PATH").unwrap_or_default();
+        #[cfg(windows)]
+        let cwd = PathBuf::from(git_argument_path(cwd));
+        #[cfg(not(windows))]
+        let cwd = cwd.to_path_buf();
         let mut command = Command::new(&self.binary);
         command
             .env_clear()
@@ -616,7 +620,7 @@ impl GitContext {
             .env("TMPDIR", self.scratch.path())
             .env("TEMP", self.scratch.path())
             .env("TMP", self.scratch.path())
-            .current_dir(cwd)
+            .current_dir(&cwd)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -629,7 +633,10 @@ impl GitContext {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Invalid("system Git was not found on PATH".into())
             } else {
-                Error::Io(error)
+                Error::Io(io::Error::new(
+                    error.kind(),
+                    format!("could not start Git in {}: {error}", cwd.display()),
+                ))
             }
         })?;
         collect_process_output(&mut child)
