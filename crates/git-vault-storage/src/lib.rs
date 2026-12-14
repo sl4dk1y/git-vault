@@ -346,7 +346,7 @@ pub fn create_git_snapshot(
     let source_meta = fs::symlink_metadata(bundle_source)?;
     if is_link_or_reparse(&source_meta)
         || !source_meta.is_file()
-        || file_link_count(&source_meta) > 1
+        || file_link_count(bundle_source, &source_meta)? > 1
     {
         return Err(Error::Invalid(
             "Git bundle source must be a regular single-link file".into(),
@@ -432,7 +432,7 @@ pub fn create_git_snapshot(
 fn copy_and_hash_file(source: &Path, target: &Path, relative_path: &str) -> Result<FileEntry> {
     let mut input = File::open(source)?;
     let before = input.metadata()?;
-    if file_link_count(&before) > 1 {
+    if file_link_count(source, &before)? > 1 {
         return Err(Error::Invalid("Git bundle source is hard-linked".into()));
     }
     let mut output = create_new_private_file(target)?;
@@ -1559,7 +1559,7 @@ fn copy_tree(
         } else if metadata.is_file() {
             let mut input = File::open(&path)?;
             let before = input.metadata()?;
-            if file_link_count(&before) > 1 {
+            if file_link_count(&path, &before)? > 1 {
                 return Err(Error::Invalid(format!(
                     "hard-linked source files are unsupported: {}",
                     path.display()
@@ -1786,7 +1786,7 @@ fn check_regular_path(root: &Path, path: &Path) -> io::Result<fs::Metadata> {
             ));
         }
         if index + 1 == components.len() {
-            if !metadata.is_file() || file_link_count(&metadata) > 1 {
+            if !metadata.is_file() || file_link_count(&current, &metadata)? > 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "not a regular single-link file",
@@ -1838,7 +1838,7 @@ fn collect_files(
         }
         if metadata.is_dir() {
             collect_files(root, &path, output, visited_entries, depth + 1)?;
-        } else if metadata.is_file() && file_link_count(&metadata) <= 1 {
+        } else if metadata.is_file() && file_link_count(&path, &metadata)? <= 1 {
             let relative = path
                 .strip_prefix(root)
                 .map_err(|_| Error::Corrupt("snapshot path escaped data root".into()))?;
@@ -2098,7 +2098,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::{os::windows::ffi::OsStrExt, ptr};
+        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileW;
         let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -2113,29 +2113,44 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-    #[allow(unreachable_code)]
-    false
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
 }
 
-fn file_link_count(metadata: &fs::Metadata) -> u64 {
+fn file_link_count(path: &Path, metadata: &fs::Metadata) -> io::Result<u64> {
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
-        metadata.nlink()
+        Ok(metadata.nlink())
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        u64::from(metadata.number_of_links())
+        let _ = metadata;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+
+        let file = File::open(path)?;
+        let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: the handle is valid for this call and the output pointer is writable.
+        let succeeded =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) };
+        if succeeded == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: GetFileInformationByHandle initialized the structure on success.
+        Ok(u64::from(
+            unsafe { information.assume_init() }.nNumberOfLinks,
+        ))
     }
 }
 
