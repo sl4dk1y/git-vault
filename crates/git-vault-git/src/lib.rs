@@ -857,7 +857,14 @@ mod tests {
         let status_before = run(&ctx, &repo, "source status", &["status", "--porcelain"]);
 
         let snapshot = backup_repository(&repo, &vault).unwrap();
-        assert_eq!(snapshot.state, storage::PublicationState::Published);
+        assert_eq!(
+            snapshot.state,
+            if cfg!(windows) {
+                storage::PublicationState::PublishedWithUncertainDurability
+            } else {
+                storage::PublicationState::Published
+            }
+        );
         assert!(
             storage::verify(&vault, Some(&snapshot.id)).unwrap()[0]
                 .1
