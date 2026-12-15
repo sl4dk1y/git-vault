@@ -4,6 +4,10 @@ All notable changes are recorded here. This project has not made a release.
 
 ## Unreleased
 
+- Fixed Link parsing across multiple fields and added offline checks for GitHub inventory, raw JSON and normalized records.
+- Added read-only GitHub discovery and bounded metadata export, with raw response preservation and version 4 snapshots.
+- Bounded Git subprocess output collection when descendants retain pipes.
+
 - Adopted Apache License 2.0 with a root license file and workspace-inherited crate metadata.
 - Added repository workflow guidance, privacy-safe issue/PR templates, Dependabot configuration, and documentation of ZIP-based history reconstruction.
 - Added local snapshot restore with verify-before-copy, copy-time SHA-256 checks, sibling staging, dry-run, and no-replace publication.
@@ -13,6 +17,6 @@ All notable changes are recorded here. This project has not made a release.
 - Hardened manifest validation, symlink/reparse traversal, path portability, file-count/size bounds, private Unix permissions, and source-path privacy.
 - Replaced manual CLI parsing with clap and added CLI integration plus storage regression tests.
 - Added `.gitignore`, audit findings, updated threat model, and ADRs for publication, schema versioning, and CLI parsing.
-- GitHub/Forgejo provider integrations and synchronization remain unimplemented.
+- Forgejo integration and synchronization remain unimplemented.
 - Added initial Rust workspace and cross-platform CI workflow.
 - Added research, requirements, architecture, backup format, API capability, threat model, and project governance documents.

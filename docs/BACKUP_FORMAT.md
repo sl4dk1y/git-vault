@@ -54,6 +54,33 @@ Only regular files are captured. Empty directories, permissions, ownership, time
 
 If the source root contains `.backupignore`, snapshot creation reads it as UTF-8, up to 1 MiB. It accepts at most 256 rules, each at most 4,096 bytes and 128 wildcards, with a total matching-work budget of 100 million estimated character operations. Blank lines and lines beginning with `#` are ignored. `?` matches one Unicode scalar; `*` matches any number of non-slash characters and `**` may cross slashes. A trailing `/` limits a rule to directories and excludes that directory tree. Patterns without `/` match a component at any depth; patterns with `/` are relative to the source root. Negation, absolute, character-class, brace, and backslash patterns are rejected. Windows path separators are normalized to `/` before matching. These rules are Git Vault's own bounded glob subset and are not compatible with gitignore. The `.backupignore` file itself is included in local snapshots. Restore never reads or applies `.backupignore`.
 
+## GitHub metadata schema version 4
+
+The format `git-vault-github-metadata` uses source kind `github-metadata`.
+`data/github/records.json` contains the normalized repository and records.
+`data/github/raw/<resource>-<page>.json` contains exact decoded response body
+bytes, including unknown fields. Names are generated from a fixed resource enum
+and sequential page numbers. The `github` manifest object records repository
+ID and name, start and completion timestamps, API version, completeness, and a
+page inventory with endpoint, capture time, count, path and SHA-256. The file
+table also contains lengths and hashes. No HTTP headers are stored.
+
+Complete describes successful retrieval of all pages declared by the selected
+endpoints, subject to visibility and limits. It does not imply a consistent
+point in time or coverage of all GitHub resources. The v4 inventory does not
+retain Link headers and cannot independently prove the absence of a further page.
+Verification checks raw JSON counts, repository and resource endpoints,
+normalized records and per-release asset responses against the inventory and
+file hashes. Empty releases need no asset response, while each release requires
+at least one response even when its assets array is empty.
+
+Only complete exports can be published. A failed network export creates no
+staging directory. A storage failure can leave sensitive staging data for
+manual inspection under the existing recovery policy. Generic local restore
+extracts the metadata files into an absent directory. It does not restore
+resources to GitHub or Forgejo. Versions 2 and 3 remain readable without
+migration. See [GitHub provider](GITHUB_PROVIDER.md) for limits and omissions.
+
 ## Verification
 
 Verification validates the vault marker and directory structure, validates the complete manifest before opening any payload path, rejects links/reparse points in every path component, and checks each file's size and SHA-256. It also walks the data directory to find unlisted payloads. A missing file is reported as damage; malformed manifests and unsafe entries are errors. Unreadable files return an error and never yield a successful report. `VerifyReport::is_clean()` is true only after a complete walk with no damaged or extra files. An empty vault is not a successful verification.

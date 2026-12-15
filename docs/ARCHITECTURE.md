@@ -1,6 +1,6 @@
 # Architecture
 
-## Proposed flow
+## Architecture overview
 
 ```text
 CLI
@@ -11,22 +11,22 @@ CLI
  └─ Forgejo API + Git provider ──── explicit recovery/synchronization writes
 ```
 
-Provider APIs remain planned. `git-vault-storage` implements explicit vault initialization, local snapshot format v2, Git bundle snapshot format v3 metadata, verification, staging, lock reporting, and no-replace publication/restore primitives. `git-vault-git` uses the system Git executable to create and restore offline bundles; it does not contact remotes.
+GitHub read-only metadata is implemented; Forgejo APIs remain planned. `git-vault-storage` implements explicit vault initialization, local snapshot format v2, Git bundle snapshot format v3 metadata, verification, staging, lock reporting, and no-replace publication/restore primitives. `git-vault-git` uses the system Git executable to create and restore offline bundles; it does not contact remotes.
 
 ## Responsibilities
 
 - `git-vault-cli`: argument parsing and human-readable command output. Later commands: `backup`, `verify`, `restore`, `sync`.
 - `git-vault-core`: provider-neutral IDs, manifest types, orchestration, state transitions, conflict reporting, and errors.
-- `git-vault-github`: read-only source discovery and API payload collection. It must not expose mutation methods.
+- `git-vault-github`: read-only source discovery and API payload collection. It exposes no mutation methods.
 - `git-vault-forgejo`: capability/version discovery and explicit, opt-in destination writes.
 - `git-vault-storage`: local paths, staged snapshot writes, hashes, manifest validation, and snapshot reads. The MVP currently accepts regular files only.
 - `git-vault-git`: system Git process isolation, repository eligibility checks, bundle creation/verification, mirror restore, and refs/HEAD comparison. It depends on storage for versioned Git metadata and safe publication; storage does not depend on the Git crate.
 
-Keep crate boundaries only while they prevent accidental writes or clarify provider-specific responsibilities. Do not add a generic plugin framework, event bus, database, or async runtime before measured need.
+Keep crate boundaries only while they prevent accidental writes or clarify provider-specific responsibilities. Avoid a generic plugin framework, event bus, database, or direct async runtime integration without measured need.
 
 ## Backup, restore, verify, synchronization
 
-- **Backup**: discover selected repositories; fetch Git refs; capture selected API pages as raw response payloads; normalize supported fields; write a temporary snapshot; verify its checksums; atomically publish with no-replace semantics; then advance the checkpoint.
+- **Backup**: discover selected repositories; fetch Git refs; capture selected API pages as raw response payloads; normalize supported fields; write a temporary snapshot; verify its checksums; atomically publish with no-replace semantics; Future resumable synchronization would advance a checkpoint after publication.
 - **Verify**: operate offline; require a valid initialized vault and at least one selected snapshot; validate manifest schema and paths before opening payloads, then check file lengths and SHA-256 hashes. An empty vault is explicitly reported as “no snapshots to verify,” not successful verification.
 - **Local restore**: verify the complete snapshot, copy only manifest-declared files into a sibling staging directory, hash while copying, verify staged output, then publish to an absent destination with a no-replace rename. `--dry-run` performs read-only validation.
 - **Git backup/restore**: create a self-contained bundle of all refs under `refs/`, record symbolic or detached HEAD and Git object format in schema v3, then restore as a bare mirror. Verify refs, object IDs, bundle integrity, and `git fsck` before publication. User configuration, provider metadata, and LFS/submodule payloads are outside this scope.
@@ -40,15 +40,15 @@ Use the system `git` executable for clone/fetch/bundle/fsck operations in the fi
 
 Keep GitHub and Forgejo HTTP clients separate at the boundary, with shared provider-neutral records in core. Save original API JSON payloads separately from normalized schema versions to retain unknown fields and support re-normalization. Do not serialize access tokens or response headers containing credentials. Target Forgejo's live OpenAPI document at runtime or support a tested major-version range; don't assume all Forgejo instances run the same release or settings.
 
-## Dependencies under consideration
+## Dependency decisions
 
 | Dependency | Decision | Rationale |
 | --- | --- | --- |
 | `clap` | Include | Strict subcommands/options, duplicate rejection, contextual help, and predictable parse errors. |
-| `tokio` | Defer | No async I/O exists yet; choose when API concurrency is designed. |
-| `reqwest` | Defer | Add when HTTP transport is implemented; decide TLS/backend features deliberately. |
+| `tokio` | Transitive | Reqwest uses Tokio internally; the public client is synchronous. |
+| `reqwest` | Include | Blocking HTTPS with rustls and streaming gzip decoding. |
 | `octocrab` | Defer | Evaluate against direct REST needs, endpoint coverage, rate-limit control, and raw-response preservation. |
-| `serde`, `serde_json` | Include | Serialize and validate versioned vault and snapshot manifests. Provider raw payload capture remains future work. |
+| `serde`, `serde_json` | Include | Serialize and validate versioned vault and snapshot manifests. Raw GitHub bodies are stored separately from normalized records. |
 | `thiserror` | Defer | Add when core/provider error enums exist. |
 | `anyhow` | Defer | CLI-only context can be useful, but avoid before there are fallible operations. |
 | `tracing` | Defer | Add when there are operational events; ensure secrets are redacted. |
@@ -59,7 +59,26 @@ Keep GitHub and Forgejo HTTP clients separate at the boundary, with shared provi
 | `libc` / `windows-sys` | Include, target-specific | Platform no-replace rename and process liveness checks, plus Windows hard-link metadata queries. |
 | `tempfile` | Development only | Isolated storage and CLI integration tests; runtime Git scratch directories use private UUID paths and are removed after the operation. |
 | `sqlx` | Reject for initial design | No relational database is needed for portable snapshot metadata/checkpoints; reconsider only with demonstrated query/state needs. |
-| `wiremock` | Defer | Add with isolated HTTP provider tests. |
+| `wiremock` | Defer | Isolated tests use a small local HTTP server. |
 | `keyring` | Defer | Prefer native credential helper/keyring integration after threat-model and platform behavior tests; no plaintext token store in the scaffold. |
 
-The runtime dependency set is limited to the implemented CLI, local snapshot format, and Git process wrapper. No async runtime, HTTP client, database, or provider SDK is included. System Git is required only for Git bundle commands and Git snapshot verification.
+The GitHub client uses reqwest and its transitive runtime. No database or provider SDK is included. System Git is required only for Git bundle commands and Git snapshot verification.
+
+
+## GitHub metadata implementation
+
+The CLI calls the synchronous read-only GitHub client, which separates HTTP
+transport, credentials, response normalization, pagination and retry policy.
+The client returns captured pages and a normalized document to storage. Storage
+generates paths, hashes exact body bytes, validates the inventory and publishes
+through the existing staging and no-replace protocol. Core owns shared records
+and GitHub normalization so offline verification can reconstruct the document
+from raw pages without an HTTP client. The URL parser handles issue URLs in
+both export and verification.
+
+Reqwest with rustls and gzip provides verified HTTPS and streaming decompression;
+its blocking interface fits the CLI. Serde/serde_json parse records and preserve
+the original body separately. Time formats UTC timestamps. See
+[ADR 0007](adr/0007-github-http-client.md) and
+[ADR 0008](adr/0008-github-metadata-snapshots.md).
+No database or persistent credential store is used.

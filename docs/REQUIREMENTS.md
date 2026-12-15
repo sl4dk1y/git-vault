@@ -27,7 +27,7 @@
 
 ## Current implementation boundary
 
-The current implementation initializes a local vault, captures regular files, verifies local and Git bundle snapshots, restores local snapshots into absent destinations, and backs up/restores local Git repositories as bare mirrors using system Git. `.backupignore` supports a bounded Git Vault glob subset for snapshot creation only. GitHub/Forgejo API integration, provider metadata, synchronization, encryption, a daemon, web UI, and package distribution are not implemented.
+The current implementation initializes a local vault, captures regular files, verifies local and Git bundle snapshots, restores local snapshots into absent destinations, and backs up/restores local Git repositories as bare mirrors using system Git. `.backupignore` supports a bounded Git Vault glob subset for snapshot creation only. GitHub read-only metadata export and offline verification are implemented. Forgejo integration, synchronization, encryption, a daemon, web UI, and package distribution remain unimplemented.
 
 ## Acceptance for this stage
 
@@ -38,5 +38,6 @@ The current implementation initializes a local vault, captures regular files, ve
 - Git bundle backup and restore run offline through system Git, capture refs and HEAD, verify bundle contents and object connectivity, and restore to a new bare mirror.
 - `.backupignore` parsing and matching are bounded; restore ignores these rules and follows the manifest's file list.
 - Static symlinks/reparse points, unsafe paths, unsupported versions, malformed digests/timestamps, and duplicate/conflicting paths are rejected.
+- GitHub export retains raw pages and normalized records and refuses incomplete publication.
 - CI runs formatting, Clippy, tests, and builds on macOS, Linux, and Windows without publishing artifacts.
 - Live metadata-write compatibility with an existing Forgejo pull mirror remains a Build 002 verification item for a disposable instance.

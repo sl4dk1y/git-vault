@@ -10,6 +10,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -660,6 +661,13 @@ struct CommandOutput {
 }
 
 fn collect_process_output(child: &mut Child) -> Result<CommandOutput> {
+    collect_process_output_with_timeout(child, COMMAND_TIMEOUT)
+}
+
+fn collect_process_output_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<CommandOutput> {
     let stdout = child
         .stdout
         .take()
@@ -668,28 +676,42 @@ fn collect_process_output(child: &mut Child) -> Result<CommandOutput> {
         .stderr
         .take()
         .ok_or_else(|| Error::Git("Git stderr pipe was unavailable".into()))?;
-    let stdout_reader = thread::spawn(move || read_capped(stdout));
-    let stderr_reader = thread::spawn(move || read_capped(stderr));
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = stdout_tx.send(read_capped(stdout));
+    });
+    thread::spawn(move || {
+        let _ = stderr_tx.send(read_capped(stderr));
+    });
     let started = Instant::now();
+    let timeout_error =
+        || Error::Git("Git command or output collection exceeded its timeout".into());
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() > COMMAND_TIMEOUT {
+        if started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::Git(
-                "Git command exceeded the 120 second timeout".into(),
-            ));
+            return Err(timeout_error());
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20).min(timeout.saturating_sub(started.elapsed())));
     };
-    let (stdout, stdout_truncated) = stdout_reader
-        .join()
-        .map_err(|_| Error::Git("stdout reader thread panicked".into()))??;
-    let (stderr, stderr_truncated) = stderr_reader
-        .join()
-        .map_err(|_| Error::Git("stderr reader thread panicked".into()))??;
+    // A descendant can inherit the pipes after the primary process exits.
+    // Wait only until the same deadline. Readers may finish later when those pipes close.
+    let receive = |rx: mpsc::Receiver<io::Result<(Vec<u8>, bool)>>| {
+        rx.recv_timeout(timeout.saturating_sub(started.elapsed()))
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => timeout_error(),
+                RecvTimeoutError::Disconnected => {
+                    Error::Git("Git output reader terminated unexpectedly".into())
+                }
+            })?
+            .map_err(Error::Io)
+    };
+    let (stdout, stdout_truncated) = receive(stdout_rx)?;
+    let (stderr, stderr_truncated) = receive(stderr_rx)?;
     Ok(CommandOutput {
         status,
         stdout,
@@ -749,6 +771,42 @@ fn text_output(output: Vec<u8>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_pipe_helper() {
+        match env::var("GIT_VAULT_TEST_PIPE_MODE").as_deref() {
+            Ok("parent") => {
+                let mut child = Command::new(env::current_exe().unwrap())
+                    .args(["--exact", "tests::inherited_pipe_helper", "--nocapture"])
+                    .env("GIT_VAULT_TEST_PIPE_MODE", "descendant")
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                // The test process exits while the descendant still owns the pipes.
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Ok("descendant") => thread::sleep(Duration::from_secs(4)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn inherited_pipes_cannot_extend_the_collection_deadline() {
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "tests::inherited_pipe_helper", "--nocapture"])
+            .env("GIT_VAULT_TEST_PIPE_MODE", "parent")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let result = collect_process_output_with_timeout(&mut child, Duration::from_secs(1));
+        assert!(matches!(result, Err(Error::Git(_))));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
 
     #[cfg(windows)]
     #[test]

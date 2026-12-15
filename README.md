@@ -2,14 +2,14 @@
 
 > **Pre-alpha — not production-ready.** Git Vault does not encrypt vault contents. Anyone who can read the vault filesystem may read the backed-up data. Keep vaults on storage with appropriate access controls.
 
-Git Vault is a local-first tool for backing up Git repositories and, in a future build, selected GitHub metadata for recovery to self-hosted Forgejo. GitHub is designed as a read-only source; no cloud account or telemetry service is required.
+Git Vault is a local-first tool for backing up Git repositories and selected GitHub metadata for recovery to self-hosted Forgejo. GitHub is designed as a read-only source; no cloud account or telemetry service is required.
 
-The local snapshot and restore engine and offline Git bundle flow are implemented. The tool requires explicit vault initialization, verifies content with SHA-256 manifests, restores only into new destinations, and uses the system Git executable for local repository bundles. GitHub/Forgejo integration and synchronization are not implemented.
+The local snapshot and restore engine and offline Git bundle flow are implemented. The tool requires explicit vault initialization, verifies content with SHA-256 manifests, restores only into new destinations, and uses the system Git executable for local repository bundles. GitHub metadata export is read-only. Forgejo integration and synchronization remain planned.
 
 ## Project status
 
 - Research and design: initial findings are recorded in [`docs/RESEARCH.md`](docs/RESEARCH.md) and the related design documents.
-- Implementation: local directory snapshot creation, listing, status, verification, and no-clobber restore are available. Git repositories can be backed up and restored offline as bare mirrors.
+- Implementation: local directory snapshot creation, listing, status, verification, and no-clobber restore are available. Git repositories can be backed up and restored offline as bare mirrors. GitHub metadata export is available using read-only REST requests.
 - Project name: provisional. An existing GitHub repository uses the exact name `git-vault`; see the name check in the research report. The owner must resolve naming before publication.
 - License: Apache License 2.0. See the [license text](LICENSE).
 
@@ -31,6 +31,21 @@ cargo run -p git-vault-cli -- git restore --vault ./backup --snapshot <ID> --des
 cargo run -p git-vault-cli -- git restore --vault ./backup --snapshot <ID> --destination ./restored-repository
 ```
 
+## GitHub metadata
+
+```sh
+cargo run -p git-vault-cli -- github auth status
+cargo run -p git-vault-cli -- github repos list
+cargo run -p git-vault-cli -- github repo show --repo owner/repository
+cargo run -p git-vault-cli -- github metadata backup --repo owner/repository --vault ./backup
+```
+
+Initialize the vault first. Public repositories can be read anonymously. Set
+`GIT_VAULT_GITHUB_TOKEN` for authenticated access and repository listing.
+See [authentication](docs/AUTHENTICATION.md) and [provider limits](docs/GITHUB_PROVIDER.md).
+Metadata snapshots can be verified and extracted offline with `verify` and
+`restore`. They may contain sensitive text and are not encrypted.
+
 ## Planned scope
 
 Local file snapshots capture regular files only and reject links, hard-linked payloads, and non-portable paths. Local restore requires an absent destination and does not restore filesystem metadata. Git bundle snapshots capture objects reachable from refs plus the recorded HEAD state; they omit uncommitted and untracked files, Git LFS payloads, submodule repositories, provider metadata, and local Git configuration. Snapshot format 2 remains readable; Git bundles use format 3. No automatic migration is performed. Hashes detect accidental changes but do not authenticate snapshots. A copied directory is not a point-in-time filesystem snapshot. See [`docs/RESTORE.md`](docs/RESTORE.md), [`docs/GIT_BACKUP.md`](docs/GIT_BACKUP.md), [`docs/BACKUP_FORMAT.md`](docs/BACKUP_FORMAT.md), and [`docs/audits/AUDIT_001.md`](docs/audits/AUDIT_001.md).
@@ -39,10 +54,12 @@ Vaults are not encrypted, signed, or authenticated. SHA-256 checks detect conten
 
 ## Roadmap
 
-BUILD 003 is proposed and not started: GitHub read-only discovery and metadata export, Forgejo capability discovery and opt-in metadata restore, and resumable synchronization with conflict reporting. Remaining BUILD 002 work includes validating filesystem durability and path behavior on Linux and Windows. See [`ROADMAP.md`](ROADMAP.md).
+BUILD 003 implements GitHub read-only discovery and metadata export. Forgejo capability discovery, opt-in metadata restore, and resumable synchronization remain planned. Remaining BUILD 002 work includes validating filesystem durability and path behavior on Linux and Windows. See [`ROADMAP.md`](ROADMAP.md).
 
 ## Documentation
 
+- [GitHub provider](docs/GITHUB_PROVIDER.md)
+- [Authentication](docs/AUTHENTICATION.md)
 - [Requirements](docs/REQUIREMENTS.md)
 - [Research and sources](docs/RESEARCH.md)
 - [Architecture](docs/ARCHITECTURE.md)
