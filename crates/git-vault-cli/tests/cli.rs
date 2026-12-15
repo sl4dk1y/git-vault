@@ -16,6 +16,7 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[track_caller]
 fn assert_published(output: &std::process::Output) {
     let published_with_uncertain_durability = cfg!(windows)
         && output.status.code() == Some(4)

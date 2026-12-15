@@ -451,7 +451,9 @@ fn copy_and_hash_file(source: &Path, target: &Path, relative_path: &str) -> Resu
             .checked_add(amount as u64)
             .ok_or_else(|| Error::Invalid("Git bundle size overflow".into()))?;
     }
-    output.sync_all()?;
+    output
+        .sync_all()
+        .map_err(|error| io_context(error, "sync Git bundle copy", target))?;
     let after = fs::symlink_metadata(source)?;
     if is_link_or_reparse(&after)
         || !after.is_file()
@@ -1036,14 +1038,25 @@ pub fn create_restore_staging(destination: &Path) -> Result<PathBuf> {
 
 /// Publish a prepared restore directory next to its absent destination using no-replace semantics.
 pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<RestoreState> {
+    publish_restore_staging_with_sync(staging, destination, sync_tree_all)
+}
+
+fn publish_restore_staging_with_sync(
+    staging: &Path,
+    destination: &Path,
+    sync: impl FnOnce(&Path) -> Result<()>,
+) -> Result<RestoreState> {
     let resolved_destination = resolve_new_destination(destination)?;
-    let stage_metadata = fs::symlink_metadata(staging)?;
+    let stage_metadata = fs::symlink_metadata(staging)
+        .map_err(|error| io_context(error, "read restore staging metadata", staging))?;
     if is_link_or_reparse(&stage_metadata) || !stage_metadata.is_dir() {
         return Err(Error::Invalid(
             "restore staging path must be a real directory".into(),
         ));
     }
-    let resolved_stage = staging.canonicalize()?;
+    let resolved_stage = staging
+        .canonicalize()
+        .map_err(|error| io_context(error, "resolve restore staging directory", staging))?;
     let parent = resolved_destination
         .parent()
         .ok_or_else(|| Error::Invalid("destination must have a parent directory".into()))?;
@@ -1052,7 +1065,7 @@ pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<Res
             "restore staging directory must be a sibling of the destination".into(),
         ));
     }
-    sync_tree_all(&resolved_stage)?;
+    sync(&resolved_stage)?;
     sync_directory(parent)?;
     match rename_noreplace(&resolved_stage, &resolved_destination) {
         Ok(()) => {}
@@ -1061,7 +1074,13 @@ pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<Res
                 "destination was created concurrently; no data was overwritten".into(),
             ));
         }
-        Err(error) => return Err(Error::Io(error)),
+        Err(error) => {
+            return Err(Error::Io(io_context(
+                error,
+                "publish restore directory",
+                &resolved_destination,
+            )));
+        }
     }
     if sync_directory(parent).is_err() || directory_sync_warning().is_some() {
         Ok(RestoreState::PublishedWithUncertainDurability)
@@ -1107,16 +1126,15 @@ fn sync_file(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let file = OpenOptions::new().write(true).open(path)?;
-        file.sync_all().or_else(|error| {
-            // Some Windows filesystems do not support flushing regular file handles.
-            if error.raw_os_error() == Some(1) {
-                Ok(())
-            } else {
-                Err(error)
-            }
-        })
+        OpenOptions::new().write(true).open(path)?.sync_all()
     }
+}
+
+fn io_context(error: io::Error, operation: &str, path: &Path) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{operation} {}: {error}", path.display()),
+    )
 }
 
 fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
@@ -2030,7 +2048,8 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create_new_private_file(path)?;
     file.write_all(bytes)?;
     file.write_all(b"\n")?;
-    file.sync_all()?;
+    file.sync_all()
+        .map_err(|error| io_context(error, "sync new file", path))?;
     Ok(())
 }
 
@@ -2066,6 +2085,10 @@ fn sync_tree_dirs(root: &Path) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
+    sync_directory_inner(path).map_err(|error| io_context(error, "sync directory", path))
+}
+
+fn sync_directory_inner(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(path)?.sync_all()
@@ -2910,6 +2933,25 @@ mod tests {
             ));
             assert_eq!(fs::read_dir(&real_parent).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn restore_sync_error_never_publishes_staging() {
+        let temp = tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let destination = temp.path().join("destination");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("payload"), "content").unwrap();
+
+        let result = publish_restore_staging_with_sync(&staging, &destination, |_| {
+            Err(Error::Io(io::Error::from_raw_os_error(1)))
+        });
+        assert!(matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(1)));
+        assert!(!destination.exists());
+        assert_eq!(
+            fs::read_to_string(staging.join("payload")).unwrap(),
+            "content"
+        );
     }
 
     #[test]
