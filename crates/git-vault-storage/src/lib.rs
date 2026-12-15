@@ -346,7 +346,7 @@ pub fn create_git_snapshot(
     let source_meta = fs::symlink_metadata(bundle_source)?;
     if is_link_or_reparse(&source_meta)
         || !source_meta.is_file()
-        || file_link_count(&source_meta) > 1
+        || file_link_count(bundle_source, &source_meta)? > 1
     {
         return Err(Error::Invalid(
             "Git bundle source must be a regular single-link file".into(),
@@ -417,7 +417,8 @@ pub fn create_git_snapshot(
             lock_result.err().map(|error| {
                 format!("snapshot is published; operation lock cleanup failed: {error}")
             })
-        });
+        })
+        .or_else(directory_sync_warning);
     Ok(SnapshotCreation {
         id,
         state: if durability_detail.is_some() {
@@ -432,7 +433,7 @@ pub fn create_git_snapshot(
 fn copy_and_hash_file(source: &Path, target: &Path, relative_path: &str) -> Result<FileEntry> {
     let mut input = File::open(source)?;
     let before = input.metadata()?;
-    if file_link_count(&before) > 1 {
+    if file_link_count(source, &before)? > 1 {
         return Err(Error::Invalid("Git bundle source is hard-linked".into()));
     }
     let mut output = create_new_private_file(target)?;
@@ -450,7 +451,9 @@ fn copy_and_hash_file(source: &Path, target: &Path, relative_path: &str) -> Resu
             .checked_add(amount as u64)
             .ok_or_else(|| Error::Invalid("Git bundle size overflow".into()))?;
     }
-    output.sync_all()?;
+    output
+        .sync_all()
+        .map_err(|error| io_context(error, "sync Git bundle copy", target))?;
     let after = fs::symlink_metadata(source)?;
     if is_link_or_reparse(&after)
         || !after.is_file()
@@ -571,11 +574,15 @@ fn create_snapshot_with_hook(
         .and_then(|_| sync_directory(&staging_root))
         .and_then(|_| sync_directory(&snapshots_root));
     let lock_result = _lock.release();
-    let durability_detail = sync_result.err().map(|e| e.to_string()).or_else(|| {
-        lock_result
-            .err()
-            .map(|e| format!("snapshot is published; operation lock cleanup failed: {e}"))
-    });
+    let durability_detail = sync_result
+        .err()
+        .map(|e| e.to_string())
+        .or_else(|| {
+            lock_result
+                .err()
+                .map(|e| format!("snapshot is published; operation lock cleanup failed: {e}"))
+        })
+        .or_else(directory_sync_warning);
     Ok(SnapshotCreation {
         id,
         state: if durability_detail.is_some() {
@@ -756,7 +763,8 @@ fn restore_snapshot_with_hook(
     )
     .and_then(|_| sync_directory(parent))
     .err()
-    .map(|error| error.to_string());
+    .map(|error| error.to_string())
+    .or_else(directory_sync_warning);
     Ok(RestoreResult {
         files,
         bytes: total_bytes,
@@ -817,7 +825,13 @@ fn resolve_new_destination(path: &Path) -> Result<PathBuf> {
     let mut prefix = PathBuf::new();
     for component in parent.components() {
         prefix.push(component.as_os_str());
-        let metadata = fs::symlink_metadata(&prefix)?;
+        // A Windows drive or UNC prefix is not a filesystem path until the root
+        // separator is appended. Check the complete root on the next iteration.
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&prefix)
+            .map_err(|error| io_context(error, "inspect destination parent", &prefix))?;
         if is_link_or_reparse(&metadata) && !is_trusted_platform_path_alias(&prefix)? {
             return Err(Error::Invalid(format!(
                 "destination parent contains a symbolic link or reparse point: {}",
@@ -1030,14 +1044,25 @@ pub fn create_restore_staging(destination: &Path) -> Result<PathBuf> {
 
 /// Publish a prepared restore directory next to its absent destination using no-replace semantics.
 pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<RestoreState> {
+    publish_restore_staging_with_sync(staging, destination, sync_tree_all)
+}
+
+fn publish_restore_staging_with_sync(
+    staging: &Path,
+    destination: &Path,
+    sync: impl FnOnce(&Path) -> Result<()>,
+) -> Result<RestoreState> {
     let resolved_destination = resolve_new_destination(destination)?;
-    let stage_metadata = fs::symlink_metadata(staging)?;
+    let stage_metadata = fs::symlink_metadata(staging)
+        .map_err(|error| io_context(error, "read restore staging metadata", staging))?;
     if is_link_or_reparse(&stage_metadata) || !stage_metadata.is_dir() {
         return Err(Error::Invalid(
             "restore staging path must be a real directory".into(),
         ));
     }
-    let resolved_stage = staging.canonicalize()?;
+    let resolved_stage = staging
+        .canonicalize()
+        .map_err(|error| io_context(error, "resolve restore staging directory", staging))?;
     let parent = resolved_destination
         .parent()
         .ok_or_else(|| Error::Invalid("destination must have a parent directory".into()))?;
@@ -1046,7 +1071,7 @@ pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<Res
             "restore staging directory must be a sibling of the destination".into(),
         ));
     }
-    sync_tree_all(&resolved_stage)?;
+    sync(&resolved_stage)?;
     sync_directory(parent)?;
     match rename_noreplace(&resolved_stage, &resolved_destination) {
         Ok(()) => {}
@@ -1055,9 +1080,15 @@ pub fn publish_restore_staging(staging: &Path, destination: &Path) -> Result<Res
                 "destination was created concurrently; no data was overwritten".into(),
             ));
         }
-        Err(error) => return Err(Error::Io(error)),
+        Err(error) => {
+            return Err(Error::Io(io_context(
+                error,
+                "publish restore directory",
+                &resolved_destination,
+            )));
+        }
     }
-    if sync_directory(parent).is_err() {
+    if sync_directory(parent).is_err() || directory_sync_warning().is_some() {
         Ok(RestoreState::PublishedWithUncertainDurability)
     } else {
         Ok(RestoreState::Published)
@@ -1075,7 +1106,15 @@ fn sync_tree_all(root: &Path) -> Result<()> {
         if metadata.is_dir() {
             sync_tree_all(&path)?;
         } else if metadata.is_file() {
-            File::open(path)?.sync_all()?;
+            sync_file(&path).map_err(|error| {
+                Error::Io(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not sync restore staging file {}: {error}",
+                        path.display()
+                    ),
+                ))
+            })?;
         } else {
             return Err(Error::Corrupt(
                 "unsupported file in restore staging tree".into(),
@@ -1084,6 +1123,48 @@ fn sync_tree_all(root: &Path) -> Result<()> {
     }
     sync_directory(root)?;
     Ok(())
+}
+
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+fn sync_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        // Git marks pack indexes read-only. Windows requires a writable handle
+        // for FlushFileBuffers, so restore the original attribute after flushing.
+        let permissions = fs::metadata(path)?.permissions();
+        if !permissions.readonly() {
+            return OpenOptions::new().write(true).open(path)?.sync_all();
+        }
+        let mut writable = permissions.clone();
+        writable.set_readonly(false);
+        fs::set_permissions(path, writable)?;
+        let sync = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.sync_all());
+        let restore = fs::set_permissions(path, permissions);
+        match (sync, restore) {
+            (Err(sync), Err(restore)) => Err(io::Error::new(
+                sync.kind(),
+                format!(
+                    "file sync failed: {sync}; restoring read-only attribute failed: {restore}"
+                ),
+            )),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+}
+
+fn io_context(error: io::Error, operation: &str, path: &Path) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{operation} {}: {error}", path.display()),
+    )
 }
 
 fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
@@ -1559,7 +1640,7 @@ fn copy_tree(
         } else if metadata.is_file() {
             let mut input = File::open(&path)?;
             let before = input.metadata()?;
-            if file_link_count(&before) > 1 {
+            if file_link_count(&path, &before)? > 1 {
                 return Err(Error::Invalid(format!(
                     "hard-linked source files are unsupported: {}",
                     path.display()
@@ -1786,7 +1867,7 @@ fn check_regular_path(root: &Path, path: &Path) -> io::Result<fs::Metadata> {
             ));
         }
         if index + 1 == components.len() {
-            if !metadata.is_file() || file_link_count(&metadata) > 1 {
+            if !metadata.is_file() || file_link_count(&current, &metadata)? > 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "not a regular single-link file",
@@ -1838,7 +1919,7 @@ fn collect_files(
         }
         if metadata.is_dir() {
             collect_files(root, &path, output, visited_entries, depth + 1)?;
-        } else if metadata.is_file() && file_link_count(&metadata) <= 1 {
+        } else if metadata.is_file() && file_link_count(&path, &metadata)? <= 1 {
             let relative = path
                 .strip_prefix(root)
                 .map_err(|_| Error::Corrupt("snapshot path escaped data root".into()))?;
@@ -1997,7 +2078,8 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create_new_private_file(path)?;
     file.write_all(bytes)?;
     file.write_all(b"\n")?;
-    file.sync_all()?;
+    file.sync_all()
+        .map_err(|error| io_context(error, "sync new file", path))?;
     Ok(())
 }
 
@@ -2033,6 +2115,10 @@ fn sync_tree_dirs(root: &Path) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
+    sync_directory_inner(path).map_err(|error| io_context(error, "sync directory", path))
+}
+
+fn sync_directory_inner(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(path)?.sync_all()
@@ -2042,11 +2128,30 @@ fn sync_directory(path: &Path) -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         OpenOptions::new()
-            .read(true)
+            .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?
-            .sync_all()
+            .open(path)
+            .and_then(|directory| directory.sync_all())
+            .or_else(|error| {
+                // ERROR_INVALID_FUNCTION means this Windows filesystem cannot open or flush directory handles.
+                if error.raw_os_error() == Some(1) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
     }
+}
+
+fn directory_sync_warning() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(
+                "Windows file and directory flush support varies by filesystem; namespace durability is reported as uncertain".into(),
+        )
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
@@ -2098,7 +2203,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::{os::windows::ffi::OsStrExt, ptr};
+        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileW;
         let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -2113,29 +2218,82 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-    #[allow(unreachable_code)]
-    false
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
 }
 
-fn file_link_count(metadata: &fs::Metadata) -> u64 {
+fn file_link_count(path: &Path, metadata: &fs::Metadata) -> io::Result<u64> {
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
-        metadata.nlink()
+        Ok(metadata.nlink())
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        u64::from(metadata.number_of_links())
+        let _ = metadata;
+        use std::os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle},
+        };
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+        };
+
+        let encoded_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Request metadata access only so verification does not need read access to the payload.
+        // SAFETY: the UTF-16 path is terminated and all pointer arguments remain valid for the call.
+        let handle = unsafe {
+            CreateFileW(
+                encoded_path.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot open file metadata for hard-link check {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+        // SAFETY: CreateFileW returned a valid owned handle, which File closes on drop.
+        let file = unsafe { File::from_raw_handle(handle) };
+        let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: the handle is valid for this call and the output pointer is writable.
+        let succeeded =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) };
+        if succeeded == 0 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot query file metadata for hard-link check {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+        // SAFETY: GetFileInformationByHandle initialized the structure on success.
+        Ok(u64::from(
+            unsafe { information.assume_init() }.nNumberOfLinks,
+        ))
     }
 }
 
@@ -2165,7 +2323,7 @@ fn process_is_alive(pid: u32) -> bool {
         }
         // SAFETY: handle is non-null and returned by OpenProcess.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-        return true;
+        true
     }
 }
 
@@ -2692,7 +2850,14 @@ mod tests {
         let id = create(&source, &vault);
         let destination = temp.path().join("restored");
         let result = restore_snapshot(&vault, &id, &destination, false).unwrap();
-        assert_eq!(result.state, RestoreState::Published);
+        assert_eq!(
+            result.state,
+            if cfg!(windows) {
+                RestoreState::PublishedWithUncertainDurability
+            } else {
+                RestoreState::Published
+            }
+        );
         assert_eq!(result.files, 2);
         assert_eq!(
             fs::read(destination.join("manifest.json")).unwrap(),
@@ -2716,7 +2881,14 @@ mod tests {
         assert_eq!(result.files, 0);
         assert!(!destination.exists());
         let result = restore_snapshot(&vault, &id, &destination, false).unwrap();
-        assert_eq!(result.state, RestoreState::Published);
+        assert_eq!(
+            result.state,
+            if cfg!(windows) {
+                RestoreState::PublishedWithUncertainDurability
+            } else {
+                RestoreState::Published
+            }
+        );
         assert!(destination.is_dir());
         assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
     }
@@ -2791,6 +2963,66 @@ mod tests {
             ));
             assert_eq!(fs::read_dir(&real_parent).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn sync_file_restores_readonly_attribute() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("pack.idx");
+        fs::write(&path, "index").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+
+        let result = sync_file(&path);
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        let was_readonly = permissions.readonly();
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+        result.unwrap();
+        assert!(was_readonly);
+        assert_eq!(fs::read_to_string(path).unwrap(), "index");
+    }
+
+    #[test]
+    fn canonical_destination_can_be_resolved_and_published_again() {
+        let temp = tempdir().unwrap();
+        let destination = temp.path().canonicalize().unwrap().join("destination");
+        let resolved = resolve_new_destination(&destination).unwrap();
+        assert_eq!(resolve_new_destination(&resolved).unwrap(), resolved);
+
+        let staging = create_restore_staging(&resolved).unwrap();
+        fs::write(staging.join("payload"), "content").unwrap();
+        let state = publish_restore_staging(&staging, &resolved).unwrap();
+        assert!(matches!(
+            state,
+            RestoreState::Published | RestoreState::PublishedWithUncertainDurability
+        ));
+        assert_eq!(
+            fs::read_to_string(resolved.join("payload")).unwrap(),
+            "content"
+        );
+    }
+
+    #[test]
+    fn restore_sync_error_never_publishes_staging() {
+        let temp = tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let destination = temp.path().join("destination");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("payload"), "content").unwrap();
+
+        let result = publish_restore_staging_with_sync(&staging, &destination, |_| {
+            Err(Error::Io(io::Error::from_raw_os_error(1)))
+        });
+        assert!(matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(1)));
+        assert!(!destination.exists());
+        assert_eq!(
+            fs::read_to_string(staging.join("payload")).unwrap(),
+            "content"
+        );
     }
 
     #[test]

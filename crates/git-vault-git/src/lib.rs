@@ -217,8 +217,8 @@ pub fn restore_repository(
 
     let stage = storage::create_restore_staging(&destination)?;
     let mut clone_args = strings(&["-c", "protocol.file.allow=always", "clone", "--mirror"]);
-    clone_args.push(bundle.path.as_os_str().to_os_string());
-    clone_args.push(stage.as_os_str().to_os_string());
+    clone_args.push(git_argument_path(&bundle.path));
+    clone_args.push(git_argument_path(&stage));
     git.checked("bundle clone", scratch.path(), clone_args)
         .map_err(|error| Error::Corrupt(error.to_string()))?;
 
@@ -447,7 +447,7 @@ fn verify_bundle(
         &verify_repo,
         {
             let mut args = strings(&["bundle", "verify"]);
-            args.push(bundle.as_os_str().to_os_string());
+            args.push(git_argument_path(bundle));
             args
         },
     )
@@ -455,7 +455,7 @@ fn verify_bundle(
     let heads = git
         .checked("bundle ref enumeration", &verify_repo, {
             let mut args = strings(&["bundle", "list-heads"]);
-            args.push(bundle.as_os_str().to_os_string());
+            args.push(git_argument_path(bundle));
             args
         })
         .map_err(|error| Error::Corrupt(error.to_string()))?;
@@ -463,6 +463,22 @@ fn verify_bundle(
         compare_advertised_refs(&heads, &expected.refs)?;
     }
     Ok(())
+}
+
+fn git_argument_path(path: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        const VERBATIM_PREFIX: &str = r"\\?\";
+        let path_text = path.as_os_str().to_string_lossy();
+        if let Some(path_text) = path_text.strip_prefix(VERBATIM_PREFIX) {
+            let path_text = path_text
+                .strip_prefix(r"UNC\")
+                .map(|unc_path| format!(r"\\{unc_path}"))
+                .unwrap_or_else(|| path_text.to_owned());
+            return path_text.into();
+        }
+    }
+    path.as_os_str().to_os_string()
 }
 
 fn compare_advertised_refs(output: &[u8], refs: &[GitRef]) -> Result<()> {
@@ -584,6 +600,10 @@ impl GitContext {
 
     fn run(&self, cwd: &Path, args: Vec<OsString>) -> Result<CommandOutput> {
         let path = env::var_os("PATH").unwrap_or_default();
+        #[cfg(windows)]
+        let cwd = PathBuf::from(git_argument_path(cwd));
+        #[cfg(not(windows))]
+        let cwd = cwd.to_path_buf();
         let mut command = Command::new(&self.binary);
         command
             .env_clear()
@@ -600,7 +620,7 @@ impl GitContext {
             .env("TMPDIR", self.scratch.path())
             .env("TEMP", self.scratch.path())
             .env("TMP", self.scratch.path())
-            .current_dir(cwd)
+            .current_dir(&cwd)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -613,7 +633,10 @@ impl GitContext {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Invalid("system Git was not found on PATH".into())
             } else {
-                Error::Io(error)
+                Error::Io(io::Error::new(
+                    error.kind(),
+                    format!("could not start Git in {}: {error}", cwd.display()),
+                ))
             }
         })?;
         collect_process_output(&mut child)
@@ -727,6 +750,19 @@ fn text_output(output: Vec<u8>) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn git_paths_remove_windows_verbatim_prefixes() {
+        assert_eq!(
+            git_argument_path(Path::new(r"\\?\C:\temp\mirror")),
+            OsString::from(r"C:\temp\mirror")
+        );
+        assert_eq!(
+            git_argument_path(Path::new(r"\\?\UNC\server\share\mirror")),
+            OsString::from(r"\\server\share\mirror")
+        );
+    }
+
     fn run(ctx: &GitContext, cwd: &Path, label: &str, values: &[&str]) -> Vec<u8> {
         ctx.checked(label, cwd, strings(values)).unwrap()
     }
@@ -821,7 +857,14 @@ mod tests {
         let status_before = run(&ctx, &repo, "source status", &["status", "--porcelain"]);
 
         let snapshot = backup_repository(&repo, &vault).unwrap();
-        assert_eq!(snapshot.state, storage::PublicationState::Published);
+        assert_eq!(
+            snapshot.state,
+            if cfg!(windows) {
+                storage::PublicationState::PublishedWithUncertainDurability
+            } else {
+                storage::PublicationState::Published
+            }
+        );
         assert!(
             storage::verify(&vault, Some(&snapshot.id)).unwrap()[0]
                 .1
@@ -835,7 +878,14 @@ mod tests {
         );
 
         let restored = restore_repository(&vault, &snapshot.id, &destination, false).unwrap();
-        assert_eq!(restored.state, RestoreState::Published);
+        assert_eq!(
+            restored.state,
+            if cfg!(windows) {
+                RestoreState::PublishedWithUncertainDurability
+            } else {
+                RestoreState::Published
+            }
+        );
         assert_eq!(ref_map(&ctx, &destination), refs_before);
         assert_eq!(
             text_output(

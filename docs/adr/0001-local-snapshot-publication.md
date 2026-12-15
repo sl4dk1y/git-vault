@@ -12,7 +12,7 @@ A create operation takes an exclusive create-new lock file containing the proces
 ## Guarantees and limits
 
 - The implementation uses the platform's no-replace rename primitive on Linux (`renameat2`), macOS (`renameatx_np`), and Windows (`MoveFileW`). A failed no-replace rename does not overwrite a published snapshot.
-- Files and directories are synchronized before publication; `.staging` and `snapshots` parents are synchronized after rename. A failed or unsupported post-rename sync reports uncertain durability while preserving the published state.
+- Files and directories are synchronized before publication where supported; `.staging` and `snapshots` parents are synchronized after rename. Windows directory flush support varies by filesystem, so publication there reports uncertain namespace durability while preserving the published state.
 - `sync_all` requests synchronization through the OS but cannot guarantee physical-media persistence across every filesystem, device cache, or controller.
 - The lock prevents concurrent Git Vault operations that honor the lock. PID reuse can make a stale lock appear active; lock recovery is deliberately manual.
 - Static symbolic links and Windows reparse points in vault internals are rejected. The implementation is not race-safe against an active local attacker changing paths concurrently.

@@ -64,7 +64,7 @@ SHA-256 detects accidental changes but does not authenticate data. A local write
 
 ## Publication and recovery
 
-Creation uses an exclusive create-new operation lock, writes under `.staging/<operation-id>`, synchronizes payload files and directories, writes the manifest last, and verifies the staged snapshot. Publication uses a platform no-replace rename so an existing snapshot ID cannot be overwritten. It then synchronizes both rename parent directories where supported.
+Creation uses an exclusive create-new operation lock, writes under `.staging/<operation-id>`, synchronizes payload files and directories where supported, writes the manifest last, and verifies the staged snapshot. Publication uses a platform no-replace rename so an existing snapshot ID cannot be overwritten. It then synchronizes both rename parent directories where supported. On Windows, payload files are synced individually and namespace durability is reported as uncertain because directory flush support varies by filesystem.
 
 Errors before rename mean **not published**; staging is preserved. After a successful rename, a failed/unsupported parent sync means **published with uncertain durability**, not “not published.” On common filesystems, the rename is atomically visible on the same volume; OS sync requests cannot promise physical-media persistence on every storage stack.
 
