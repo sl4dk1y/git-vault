@@ -825,7 +825,13 @@ fn resolve_new_destination(path: &Path) -> Result<PathBuf> {
     let mut prefix = PathBuf::new();
     for component in parent.components() {
         prefix.push(component.as_os_str());
-        let metadata = fs::symlink_metadata(&prefix)?;
+        // A Windows drive or UNC prefix is not a filesystem path until the root
+        // separator is appended. Check the complete root on the next iteration.
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&prefix)
+            .map_err(|error| io_context(error, "inspect destination parent", &prefix))?;
         if is_link_or_reparse(&metadata) && !is_trusted_platform_path_alias(&prefix)? {
             return Err(Error::Invalid(format!(
                 "destination parent contains a symbolic link or reparse point: {}",
@@ -2933,6 +2939,26 @@ mod tests {
             ));
             assert_eq!(fs::read_dir(&real_parent).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn canonical_destination_can_be_resolved_and_published_again() {
+        let temp = tempdir().unwrap();
+        let destination = temp.path().canonicalize().unwrap().join("destination");
+        let resolved = resolve_new_destination(&destination).unwrap();
+        assert_eq!(resolve_new_destination(&resolved).unwrap(), resolved);
+
+        let staging = create_restore_staging(&resolved).unwrap();
+        fs::write(staging.join("payload"), "content").unwrap();
+        let state = publish_restore_staging(&staging, &resolved).unwrap();
+        assert!(matches!(
+            state,
+            RestoreState::Published | RestoreState::PublishedWithUncertainDurability
+        ));
+        assert_eq!(
+            fs::read_to_string(resolved.join("payload")).unwrap(),
+            "content"
+        );
     }
 
     #[test]
