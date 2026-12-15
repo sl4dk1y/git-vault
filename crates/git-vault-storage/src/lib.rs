@@ -1132,7 +1132,30 @@ fn sync_file(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        OpenOptions::new().write(true).open(path)?.sync_all()
+        // Git marks pack indexes read-only. Windows requires a writable handle
+        // for FlushFileBuffers, so restore the original attribute after flushing.
+        let permissions = fs::metadata(path)?.permissions();
+        if !permissions.readonly() {
+            return OpenOptions::new().write(true).open(path)?.sync_all();
+        }
+        let mut writable = permissions.clone();
+        writable.set_readonly(false);
+        fs::set_permissions(path, writable)?;
+        let sync = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.sync_all());
+        let restore = fs::set_permissions(path, permissions);
+        match (sync, restore) {
+            (Err(sync), Err(restore)) => Err(io::Error::new(
+                sync.kind(),
+                format!(
+                    "file sync failed: {sync}; restoring read-only attribute failed: {restore}"
+                ),
+            )),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 }
 
@@ -2939,6 +2962,26 @@ mod tests {
             ));
             assert_eq!(fs::read_dir(&real_parent).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn sync_file_restores_readonly_attribute() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("pack.idx");
+        fs::write(&path, "index").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+
+        let result = sync_file(&path);
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        let was_readonly = permissions.readonly();
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+        result.unwrap();
+        assert!(was_readonly);
+        assert_eq!(fs::read_to_string(path).unwrap(), "index");
     }
 
     #[test]
