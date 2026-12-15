@@ -125,18 +125,7 @@ impl Client {
 }
 
 pub(super) fn validate_name(name: &str) -> Result<()> {
-    let parts: Vec<_> = name.split('/').collect();
-    if parts.len() != 2
-        || parts.iter().any(|s| {
-            s.is_empty()
-                || s.len() > 100
-                || *s == "."
-                || *s == ".."
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        })
-    {
+    if !git_vault_core::github::valid_repository_name(name) {
         return Err(Error::InvalidInput);
     }
     Ok(())
@@ -151,72 +140,11 @@ pub(super) fn string(value: &Value, key: &str) -> Result<String> {
         .map(str::to_owned)
         .ok_or(Error::InvalidResponse)
 }
-pub(super) fn optional(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).map(str::to_owned)
-}
-pub(super) fn id(value: &Value) -> Result<u64> {
-    value
-        .get("id")
-        .and_then(Value::as_u64)
-        .filter(|id| *id > 0)
-        .ok_or(Error::InvalidResponse)
-}
 pub(super) fn repository(v: &Value) -> Result<Repository> {
-    let full_name = string(v, "full_name")?;
-    validate_name(&full_name).map_err(|_| Error::InvalidResponse)?;
-    Ok(Repository {
-        id: id(v)?,
-        owner: string(&v["owner"], "login")?,
-        name: string(v, "name")?,
-        full_name,
-        visibility: optional(v, "visibility").unwrap_or_else(|| {
-            if v["private"] == true {
-                "private".into()
-            } else {
-                "public".into()
-            }
-        }),
-        default_branch: string(v, "default_branch")?,
-        archived: v["archived"].as_bool().ok_or(Error::InvalidResponse)?,
-        fork: v["fork"].as_bool().ok_or(Error::InvalidResponse)?,
-        created_at: optional(v, "created_at"),
-        updated_at: optional(v, "updated_at"),
-        pushed_at: optional(v, "pushed_at"),
-        size_kib: v["size"].as_u64(),
-    })
+    git_vault_core::github::repository(v).ok_or(Error::InvalidResponse)
 }
 pub(super) fn record(resource: Resource, v: &Value, release_id: Option<u64>) -> Result<Record> {
-    let issue_number = if resource == Resource::IssueComments {
-        let url = Url::parse(&string(v, "issue_url")?).map_err(|_| Error::InvalidResponse)?;
-        Some(
-            url.path_segments()
-                .and_then(|mut s| s.next_back())
-                .and_then(|s| s.parse().ok())
-                .ok_or(Error::InvalidResponse)?,
-        )
-    } else {
-        None
-    };
-    Ok(Record {
-        resource,
-        id: id(v)?,
-        number: v["number"].as_u64(),
-        name: optional(v, "name"),
-        title: optional(v, "title"),
-        state: optional(v, "state"),
-        body: optional(v, "body"),
-        author: v.get("user").and_then(|u| optional(u, "login")),
-        description: optional(v, "description"),
-        tag_name: optional(v, "tag_name"),
-        draft: v["draft"].as_bool(),
-        prerelease: v["prerelease"].as_bool(),
-        size: v["size"].as_u64(),
-        content_type: optional(v, "content_type"),
-        issue_number,
-        release_id,
-        created_at: optional(v, "created_at"),
-        updated_at: optional(v, "updated_at"),
-    })
+    git_vault_core::github::record(resource, v, release_id).ok_or(Error::InvalidResponse)
 }
 pub(super) fn timestamp() -> Result<String> {
     OffsetDateTime::now_utc()

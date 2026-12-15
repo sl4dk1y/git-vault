@@ -1,5 +1,7 @@
 //! Provider-neutral records for versioned Git Vault metadata snapshots.
 
+pub mod github;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

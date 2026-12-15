@@ -1252,6 +1252,13 @@ fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
             report.extra.push(name);
         }
     }
+    if let Some(metadata) = manifest
+        .github
+        .as_ref()
+        .filter(|_| report.damaged.is_empty() && report.extra.is_empty())
+    {
+        github::verify_github_payloads(&data, metadata, &manifest.files)?;
+    }
     report.verified = true;
     Ok(report)
 }
