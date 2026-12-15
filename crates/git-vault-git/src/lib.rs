@@ -218,7 +218,7 @@ pub fn restore_repository(
     let stage = storage::create_restore_staging(&destination)?;
     let mut clone_args = strings(&["-c", "protocol.file.allow=always", "clone", "--mirror"]);
     clone_args.push(git_argument_path(&bundle.path));
-    clone_args.push(stage.as_os_str().to_os_string());
+    clone_args.push(git_argument_path(&stage));
     git.checked("bundle clone", scratch.path(), clone_args)
         .map_err(|error| Error::Corrupt(error.to_string()))?;
 
@@ -749,6 +749,19 @@ fn text_output(output: Vec<u8>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn git_paths_remove_windows_verbatim_prefixes() {
+        assert_eq!(
+            git_argument_path(Path::new(r"\\?\C:\temp\mirror")),
+            OsString::from(r"C:\temp\mirror")
+        );
+        assert_eq!(
+            git_argument_path(Path::new(r"\\?\UNC\server\share\mirror")),
+            OsString::from(r"\\server\share\mirror")
+        );
+    }
 
     fn run(ctx: &GitContext, cwd: &Path, label: &str, values: &[&str]) -> Vec<u8> {
         ctx.checked(label, cwd, strings(values)).unwrap()
