@@ -1125,6 +1125,7 @@ fn sync_tree_all(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
 fn sync_file(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -2966,6 +2967,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     fn sync_file_restores_readonly_attribute() {
         let temp = tempdir().unwrap();
         let path = temp.path().join("pack.idx");
