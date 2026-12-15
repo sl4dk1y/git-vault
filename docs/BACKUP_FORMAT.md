@@ -65,6 +65,15 @@ ID and name, start and completion timestamps, API version, completeness, and a
 page inventory with endpoint, capture time, count, path and SHA-256. The file
 table also contains lengths and hashes. No HTTP headers are stored.
 
+Complete describes successful retrieval of all pages declared by the selected
+endpoints, subject to visibility and limits. It does not imply a consistent
+point in time or coverage of all GitHub resources. The v4 inventory does not
+retain Link headers and cannot independently prove the absence of a further page.
+Verification checks raw JSON counts, repository and resource endpoints,
+normalized records and per-release asset responses against the inventory and
+file hashes. Empty releases need no asset response, while each release requires
+at least one response even when its assets array is empty.
+
 Only complete exports can be published. A failed network export creates no
 staging directory. A storage failure can leave sensitive staging data for
 manual inspection under the existing recovery policy. Generic local restore

@@ -71,7 +71,10 @@ The CLI calls the synchronous read-only GitHub client, which separates HTTP
 transport, credentials, response normalization, pagination and retry policy.
 The client returns captured pages and a normalized document to storage. Storage
 generates paths, hashes exact body bytes, validates the inventory and publishes
-through the existing staging and no-replace protocol. Core owns shared records.
+through the existing staging and no-replace protocol. Core owns shared records
+and GitHub normalization so offline verification can reconstruct the document
+from raw pages without an HTTP client. The URL parser handles issue URLs in
+both export and verification.
 
 Reqwest with rustls and gzip provides verified HTTPS and streaming decompression;
 its blocking interface fits the CLI. Serde/serde_json parse records and preserve
