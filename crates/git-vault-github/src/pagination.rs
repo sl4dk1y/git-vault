@@ -43,7 +43,7 @@ impl Client {
             match next {
                 None => return Ok(()),
                 Some(next) => {
-                    let candidate = Url::parse(&next).map_err(|_| Error::UnsafeLink)?;
+                    let candidate = final_url.join(&next).map_err(|_| Error::UnsafeLink)?;
                     self.validate_page(&candidate, &original_path, repo_id)?;
                     let query: BTreeMap<String, String> = candidate
                         .query_pairs()
@@ -106,33 +106,195 @@ fn next_link(header: Option<&str>) -> Result<Option<String>> {
     let Some(header) = header else {
         return Ok(None);
     };
-    let mut parts = Vec::new();
-    let (mut start, mut angle, mut quoted) = (0, false, false);
-    for (index, ch) in header.char_indices() {
-        match ch {
-            '<' if !quoted => angle = true,
-            '>' if !quoted => angle = false,
-            '"' if !angle => quoted = !quoted,
-            ',' if !angle && !quoted => {
-                parts.push(&header[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    if angle || quoted {
+    if header.len() > 64 * 1024 {
         return Err(Error::UnsafeLink);
     }
-    parts.push(&header[start..]);
+    let mut parser = LinkParser {
+        bytes: header.as_bytes(),
+        pos: 0,
+    };
     let mut next = None;
-    for part in parts.into_iter().filter(|p| !p.trim().is_empty()) {
-        let (url, params) = part.trim().split_once('>').ok_or(Error::UnsafeLink)?;
-        let url = url.strip_prefix('<').ok_or(Error::UnsafeLink)?;
-        if params.split(';').any(|p| p.trim() == "rel=\"next\"")
-            && next.replace(url.to_owned()).is_some()
-        {
+    loop {
+        parser.ows();
+        parser.expect(b'<')?;
+        let start = parser.pos;
+        while let Some(byte) = parser.peek() {
+            if byte == b'>' {
+                break;
+            }
+            if byte <= b' ' || byte >= 0x7f || byte == b'<' {
+                return Err(Error::UnsafeLink);
+            }
+            parser.pos += 1;
+        }
+        let target =
+            std::str::from_utf8(&parser.bytes[start..parser.pos]).map_err(|_| Error::UnsafeLink)?;
+        parser.expect(b'>')?;
+        let mut rel = None;
+        let mut anchored = false;
+        loop {
+            parser.ows();
+            if parser.peek() != Some(b';') {
+                break;
+            }
+            parser.pos += 1;
+            parser.ows();
+            let name = parser.token()?;
+            parser.ows();
+            let value = if parser.peek() == Some(b'=') {
+                parser.pos += 1;
+                parser.ows();
+                Some(parser.value()?)
+            } else {
+                None
+            };
+            if name.eq_ignore_ascii_case("rel") {
+                if rel.is_some() {
+                    return Err(Error::UnsafeLink);
+                }
+                rel = Some(value.ok_or(Error::UnsafeLink)?);
+            } else if name.eq_ignore_ascii_case("anchor") {
+                anchored = true;
+            }
+        }
+        let rel = rel.ok_or(Error::UnsafeLink)?;
+        if rel.split_ascii_whitespace().next().is_none() {
             return Err(Error::UnsafeLink);
+        }
+        for relation in rel.split_ascii_whitespace() {
+            let registered = relation
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && relation
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+            if !registered && Url::parse(relation).is_err() {
+                return Err(Error::UnsafeLink);
+            }
+            if relation.eq_ignore_ascii_case("next")
+                && (anchored || next.replace(target.to_owned()).is_some())
+            {
+                return Err(Error::UnsafeLink);
+            }
+        }
+        match parser.peek() {
+            None => break,
+            Some(b',') => parser.pos += 1,
+            _ => return Err(Error::UnsafeLink),
         }
     }
     Ok(next)
+}
+
+// RFC 8288 permits token and quoted-string parameter values, including quoted pairs.
+struct LinkParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl LinkParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn ows(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<()> {
+        if self.peek() != Some(byte) {
+            return Err(Error::UnsafeLink);
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn token(&mut self) -> Result<String> {
+        let start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_|\x60~".contains(&b))
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(Error::UnsafeLink);
+        }
+        String::from_utf8(self.bytes[start..self.pos].to_vec()).map_err(|_| Error::UnsafeLink)
+    }
+
+    fn value(&mut self) -> Result<String> {
+        if self.peek() != Some(b'"') {
+            return self.token();
+        }
+        self.pos += 1;
+        let mut value = Vec::new();
+        loop {
+            let byte = self.peek().ok_or(Error::UnsafeLink)?;
+            self.pos += 1;
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let escaped = self.peek().ok_or(Error::UnsafeLink)?;
+                    if !(b' '..0x7f).contains(&escaped) {
+                        return Err(Error::UnsafeLink);
+                    }
+                    self.pos += 1;
+                    value.push(escaped);
+                }
+                b' '..=b'~' | b'\t' => value.push(byte),
+                _ => return Err(Error::UnsafeLink),
+            }
+        }
+        String::from_utf8(value).map_err(|_| Error::UnsafeLink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_relations_follow_rfc_8288() {
+        for header in [
+            r#"<https://api.github.com/x?page=2>; rel="next""#,
+            "<https://api.github.com/x?page=2>; rel=next",
+            r#"<https://api.github.com/x?page=2>; title="a, b; \"c\""; REL = "prev NEXT"; type="application/json""#,
+            r#"<https://api.github.com/x?page=1>; rel=prev, <https://api.github.com/x?page=2>; rel=next, <https://api.github.com/x?page=9>; rel=last"#,
+        ] {
+            assert_eq!(
+                next_link(Some(header)).unwrap().as_deref(),
+                Some("https://api.github.com/x?page=2")
+            );
+        }
+        assert_eq!(next_link(None).unwrap(), None);
+        assert_eq!(
+            next_link(Some("<x>; rel=prev, <y>; rel=last")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_links_fail_closed() {
+        for header in [
+            "",
+            "<x>; rel=\"next",
+            "<x>; rel=next,",
+            "<x>; rel=next, <y>; rel=next",
+            "<x>; rel=next; rel=prev",
+            "<x>; rel=\"next,prev\"",
+            "<x>; rel=next; anchor=\"/other\"",
+            "<x>; title=\"missing relation\"",
+            "<x>; rel=next garbage",
+            "<x<y>; rel=next",
+        ] {
+            assert!(
+                matches!(next_link(Some(header)), Err(Error::UnsafeLink)),
+                "{header}"
+            );
+        }
+    }
 }

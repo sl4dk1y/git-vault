@@ -255,6 +255,69 @@ fn pagination_and_redirects_reject_untrusted_destinations() {
 }
 
 #[test]
+fn pagination_follows_all_link_fields_and_rejects_ambiguous_or_unsafe_links() {
+    let server = Server::new(|path, base| {
+        if path.contains("page=2") {
+            return json(r#"[{"id":2}]"#);
+        }
+        let links = if path.starts_with("/good?") {
+            vec![
+                (
+                    "Link".into(),
+                    "</good?per_page=100&page=1>; rel=prev".into(),
+                ),
+                (
+                    "Link".into(),
+                    "</good?per_page=100&page=2>; title=\"a, b\"; rel=\"alternate next\"".into(),
+                ),
+            ]
+        } else if path.starts_with("/duplicate?") {
+            vec![
+                (
+                    "Link".into(),
+                    "</duplicate?per_page=100&page=2>; rel=next".into(),
+                ),
+                (
+                    "Link".into(),
+                    "</duplicate?per_page=100&page=2>; rel=next".into(),
+                ),
+            ]
+        } else if path.starts_with("/malformed?") {
+            vec![(
+                "Link".into(),
+                "</malformed?per_page=100&page=2>; rel=\"next".into(),
+            )]
+        } else {
+            vec![(
+                "Link".into(),
+                format!("<{base}/other?per_page=100&page=2>; rel=next"),
+            )]
+        };
+        (200, links, b"[]".to_vec())
+    });
+    let client = server.client(true);
+    let mut budget = Budget::new();
+    let mut counts = Vec::new();
+    client
+        .pages("/good?per_page=100", None, &mut budget, |_, values| {
+            counts.push(values.len());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(counts, [0, 1]);
+    for path in [
+        "/duplicate?per_page=100",
+        "/malformed?per_page=100",
+        "/unsafe?per_page=100",
+    ] {
+        assert!(matches!(
+            client.pages(path, None, &mut Budget::new(), |_, _| Ok(())),
+            Err(Error::UnsafeLink)
+        ));
+    }
+}
+
+#[test]
 fn loops_limits_and_deadlines_are_enforced() {
     let server = Server::new(|path, base| {
         if path.starts_with("/user/repos") {

@@ -207,11 +207,18 @@ impl Client {
             if !(200..300).contains(&status) {
                 return Err(Error::Http(status));
             }
-            let link = response
+            let links = response
                 .headers()
-                .get(LINK)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+                .get_all(LINK)
+                .iter()
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .map_err(|_| Error::UnsafeLink)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let link = (!links.is_empty()).then(|| links.join(","));
             let limit = MAX_RESPONSE.min(MAX_TOTAL.saturating_sub(budget.bytes));
             let mut bytes = Vec::new();
             response
