@@ -1,5 +1,6 @@
 //! Local immutable snapshots with explicit vault initialization and verification.
 
+use git_vault_core::GitHubMetadata;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,12 +13,18 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+mod github;
+pub use github::create_github_snapshot;
+use github::validate_github_metadata;
+
 const VAULT_FORMAT: &str = "git-vault-vault";
 const VAULT_VERSION: u32 = 1;
 const SNAPSHOT_FORMAT: &str = "git-vault-local-snapshot";
 const SNAPSHOT_VERSION: u32 = 2;
 const GIT_SNAPSHOT_FORMAT: &str = "git-vault-git-snapshot";
 const GIT_SNAPSHOT_VERSION: u32 = 3;
+const GITHUB_SNAPSHOT_FORMAT: &str = "git-vault-github-metadata";
+const GITHUB_SNAPSHOT_VERSION: u32 = 4;
 const VAULT_META: &str = ".git-vault.json";
 const LOCK_FILE: &str = ".git-vault.lock";
 const MANIFEST: &str = "manifest.json";
@@ -54,6 +61,8 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitSnapshotMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHubMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +392,7 @@ pub fn create_git_snapshot(
             },
             files: vec![file],
             git: Some(metadata),
+            github: None,
         };
         validate_manifest(&manifest, &id)?;
         let bytes = serde_json::to_vec_pretty(&manifest)
@@ -538,6 +548,7 @@ fn create_snapshot_with_hook(
             },
             files,
             git: None,
+            github: None,
         };
         validate_manifest(&manifest, &id)?;
         hook(CreatePoint::BeforeManifestWrite, &stage, &data)?;
@@ -1251,9 +1262,12 @@ fn validate_manifest(manifest: &Manifest, expected_id: &str) -> Result<()> {
         manifest.format.as_str(),
         manifest.source.kind.as_str(),
     ) {
-        (SNAPSHOT_VERSION, SNAPSHOT_FORMAT, "local-directory") if manifest.git.is_none() => {}
-        (GIT_SNAPSHOT_VERSION, GIT_SNAPSHOT_FORMAT, "git-repository") if manifest.git.is_some() => {
-        }
+        (SNAPSHOT_VERSION, SNAPSHOT_FORMAT, "local-directory")
+            if manifest.git.is_none() && manifest.github.is_none() => {}
+        (GIT_SNAPSHOT_VERSION, GIT_SNAPSHOT_FORMAT, "git-repository")
+            if manifest.git.is_some() && manifest.github.is_none() => {}
+        (GITHUB_SNAPSHOT_VERSION, GITHUB_SNAPSHOT_FORMAT, "github-metadata")
+            if manifest.git.is_none() && manifest.github.is_some() => {}
         _ => {
             return Err(Error::Corrupt(format!(
                 "unsupported or inconsistent snapshot format/version/source: {}/{}/{}",
@@ -1310,6 +1324,9 @@ fn validate_manifest(manifest: &Manifest, expected_id: &str) -> Result<()> {
                 )));
             }
         }
+    }
+    if let Some(github) = &manifest.github {
+        validate_github_metadata(github, &manifest.files)?;
     }
     if let Some(git) = &manifest.git {
         validate_git_metadata(git)?;
@@ -2525,6 +2542,7 @@ mod tests {
                 })
                 .collect(),
             git: None,
+            github: None,
         };
         assert!(validate_manifest(&manifest("2026-02-31T00:00:00Z", vec![]), &id).is_err());
         assert!(
@@ -2620,6 +2638,7 @@ mod tests {
                     sha256: format!("{:x}", Sha256::digest(b"secret")),
                 }],
                 git: None,
+                github: None,
             };
             let bytes = serde_json::to_vec(&m).unwrap();
             fs::write(snapshot.join(MANIFEST), bytes).unwrap();

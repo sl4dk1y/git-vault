@@ -340,3 +340,27 @@ fn git_cli_backup_verify_and_restore_round_trip() {
     assert!(output.status.success());
     assert_eq!(text(&output.stdout).trim(), "true");
 }
+
+#[test]
+fn github_cli_is_strict_and_anonymous_status_is_explicit() {
+    let binary = env!("CARGO_BIN_EXE_git-vault");
+    let status = Command::new(binary)
+        .env_remove("GIT_VAULT_GITHUB_TOKEN")
+        .args(["github", "auth", "status"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Anonymous"));
+    let invalid = Command::new(binary)
+        .env_remove("GIT_VAULT_GITHUB_TOKEN")
+        .args(["github", "repo", "show", "--repo", "../bad"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert!(
+        !cli(&["github", "auth", "status", "--token", "test-only"])
+            .status
+            .success()
+    );
+}

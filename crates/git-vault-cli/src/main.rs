@@ -3,8 +3,9 @@ use git_vault_git::{
     Error as GitError, backup_repository, restore_repository, verify_snapshot_bundle,
 };
 use git_vault_storage::{
-    Error, OperationState, PublicationState, RestoreState, StagingState, create_snapshot,
-    init_vault, list_snapshots, operation_state, restore_snapshot, staging_operations, verify,
+    Error, OperationState, PublicationState, RestoreState, StagingState, create_github_snapshot,
+    create_snapshot, init_vault, list_snapshots, operation_state, restore_snapshot,
+    staging_operations, verify,
 };
 use std::{path::PathBuf, process};
 
@@ -42,6 +43,11 @@ enum Command {
     Git {
         #[command(subcommand)]
         command: GitCommand,
+    },
+    /// Read GitHub metadata without modifying GitHub.
+    Github {
+        #[command(subcommand)]
+        command: GithubCommand,
     },
     /// Restore a verified snapshot into a new directory.
     Restore {
@@ -99,6 +105,121 @@ enum GitCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum GithubCommand {
+    /// Inspect authentication.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+    /// List repositories visible to the authenticated user.
+    Repos {
+        #[command(subcommand)]
+        command: ReposCommand,
+    },
+    /// Show repository metadata.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+    /// Export a repository's metadata to a local vault.
+    Metadata {
+        #[command(subcommand)]
+        command: MetadataCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReposCommand {
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum RepoCommand {
+    Show {
+        #[arg(long, value_name = "OWNER/REPOSITORY")]
+        repo: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MetadataCommand {
+    Backup {
+        #[arg(long, value_name = "OWNER/REPOSITORY")]
+        repo: String,
+        #[arg(long, value_name = "DIR")]
+        vault: PathBuf,
+    },
+}
+
+fn github(command: GithubCommand) -> std::result::Result<(), (i32, String)> {
+    let client = git_vault_github::Client::from_environment().map_err(map_github_error)?;
+    match command {
+        GithubCommand::Auth {
+            command: AuthCommand::Status,
+        } => match client.identity().map_err(map_github_error)? {
+            Some(login) => println!("Authenticated as {login}"),
+            None => println!("Anonymous access (public repositories only)"),
+        },
+        GithubCommand::Repos {
+            command: ReposCommand::List,
+        } => {
+            let repos = client.repositories().map_err(map_github_error)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&repos)
+                    .map_err(|_| (5, "serialization failed".into()))?
+            );
+        }
+        GithubCommand::Repo {
+            command: RepoCommand::Show { repo },
+        } => {
+            let repo = client.repository(&repo).map_err(map_github_error)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&repo)
+                    .map_err(|_| (5, "serialization failed".into()))?
+            );
+        }
+        GithubCommand::Metadata {
+            command: MetadataCommand::Backup { repo, vault },
+        } => {
+            let export = client.export(&repo).map_err(map_github_error)?;
+            let result = create_github_snapshot(
+                &vault,
+                &export.document,
+                &export.pages,
+                &export.started_at,
+                &export.completed_at,
+            )
+            .map_err(map_error)?;
+            match result.state {
+                PublicationState::Published => {
+                    println!("Created complete GitHub metadata snapshot {}", result.id)
+                }
+                PublicationState::PublishedWithUncertainDurability => {
+                    return Err((
+                        4,
+                        format!(
+                            "GitHub snapshot {} is published, but durability is uncertain: {}",
+                            result.id,
+                            result
+                                .durability_detail
+                                .unwrap_or_else(|| "sync failed".into())
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err((code, message)) = run(cli) {
@@ -109,6 +230,7 @@ fn main() {
 
 fn run(cli: Cli) -> std::result::Result<(), (i32, String)> {
     match cli.command {
+        Command::Github { command } => github(command),
         Command::Init { vault } => {
             init_vault(&vault).map_err(map_error)?;
             println!("Initialized vault");
@@ -316,4 +438,15 @@ fn map_git_error(error: GitError) -> (i32, String) {
         GitError::Git(message) => (5, format!("Git operation failed: {message}")),
         GitError::Io(error) => (5, format!("I/O error: {error}")),
     }
+}
+
+fn map_github_error(error: git_vault_github::Error) -> (i32, String) {
+    use git_vault_github::Error as E;
+    let code = match error {
+        E::InvalidInput | E::InvalidToken => 2,
+        E::MissingToken | E::Unauthorized | E::Forbidden | E::NotFound => 6,
+        E::RateLimited { .. } | E::RetryExhausted => 7,
+        _ => 5,
+    };
+    (code, error.to_string())
 }
