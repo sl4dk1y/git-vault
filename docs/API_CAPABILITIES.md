@@ -1,6 +1,6 @@
 # API capabilities and constraints
 
-This is a design inventory, not an implemented compatibility guarantee. Exact endpoint availability and token scopes must be checked against current provider documentation and, for Forgejo, the target instance's `/swagger.v1.json`.
+This inventory includes implemented GitHub reads and planned Forgejo behavior. Live GitHub compatibility remains unverified. Exact endpoint availability and token scopes must be checked against current provider documentation and, for Forgejo, the target instance's `/swagger.v1.json`.
 
 | Data or operation | GitHub source | Forgejo destination | Expected fidelity |
 | --- | --- | --- | --- |
@@ -15,9 +15,9 @@ This is a design inventory, not an implemented compatibility guarantee. Exact en
 
 ## GitHub access policy
 
-Use a fine-grained PAT or an explicitly configured GitHub App credential with the least read permissions for selected content. For repository Git reads, require repository contents read. Add Issues and Pull requests read only when exporting those resources, and repository metadata read for inventory. Public data can be fetched anonymously subject to lower limits. Do not request write permissions, install webhooks, create check runs, mutate refs, or write issues/releases.
+Use a fine-grained PAT with the least read permissions for selected content. For repository Git reads, require repository contents read. Add Issues and Pull requests read only when exporting those resources, and repository metadata read for inventory. Public data can be fetched anonymously subject to lower limits. Do not request write permissions, install webhooks, create check runs, mutate refs, or write issues/releases.
 
-## Pagination and retry behavior (planned)
+## Pagination and retry behavior
 
 - REST: follow `Link: ...; rel="next"`; don't synthesize a `page` URL if GitHub supplies the next link.
 - GraphQL, if adopted: persist cursor and query shape, follow `pageInfo.hasNextPage`/`endCursor`, and keep `first` at or below 100.
@@ -28,3 +28,5 @@ Use a fine-grained PAT or an explicitly configured GitHub App credential with th
 ## Restore honesty
 
 Neither Git's object model nor the provider APIs promise exact restoration of account-level identities, issue/PR numbers, original timestamps, webhook deliveries, review activity, permissions, secrets, or all attachments. Preserve raw payloads and report un-restorable fields; never synthesize an author or date as though it were original.
+
+See [GitHub provider](GITHUB_PROVIDER.md) for implemented endpoints, permissions, bounds and omissions. GitHub App authentication and Forgejo operations remain planned.

@@ -8,6 +8,7 @@
 - Preserve staging and user data on errors; do not auto-delete or rewrite existing snapshots.
 - Restore only into an absent destination. Verify the complete snapshot before restore, re-check hashes while copying, and publish with no-replace semantics.
 - Invoke system Git with argument arrays through `git-vault-git`; do not use a shell, network transport, hooks, global config, or real user repositories in tests.
+- GitHub HTTP access must use the fixed API origin and read-only requests. Never persist tokens or authorization headers. Metadata snapshots use format 4 and must be complete before publication.
 - Git bundle snapshots use format 3; retain read and verification support for existing local format 2 snapshots.
 - `.backupignore` is a bounded Git Vault glob subset, not gitignore. Do not apply it to restore.
 - Add dependencies only for implemented behavior and record the reason in `docs/ARCHITECTURE.md`.

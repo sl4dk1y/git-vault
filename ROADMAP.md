@@ -20,7 +20,7 @@ This roadmap is directional and subject to owner review.
 - Verify stored refs, commit IDs, Git object format, bundle integrity, and restored object connectivity.
 - Remaining hardening: validate durability and filesystem edge cases on Linux and Windows; local CI results are not a substitute for running those platforms.
 
-## Build 003 — provider boundary (proposed)
+## Build 003 — provider boundary (GitHub implementation ready for review)
 
 1. Implement GitHub read-only discovery and metadata export with pagination, rate-limit handling, and raw payload retention.
 2. Implement Forgejo capability discovery and opt-in metadata restore; test against a disposable, version-pinned instance.

@@ -23,12 +23,12 @@ This document describes both implemented MVP controls and planned controls. It d
 | --- | --- |
 | Token leakage via process list, logs, remote URL, manifest, or crash report | Avoid token CLI arguments; use native credential helpers/keyring or protected environment handoff; redact headers and errors; never persist authorization data. |
 | Accidental source mutation | GitHub provider exposes read-only operations only; least-privilege token scope; review/test HTTP methods and Git refspecs. |
-| Malicious API payload or path traversal | Treat remote names/paths/JSON as untrusted; validate identifiers and canonical paths; enforce snapshot-root confinement and size limits. Provider inputs are not implemented yet. |
+| Malicious API payload or path traversal | Treat remote names/paths/JSON as untrusted; validate identifiers and canonical paths; enforce snapshot-root confinement and size limits. GitHub paths, links, redirects, decoded response sizes and query scope are validated. The client permits GET requests only to its fixed origin. |
 | Malicious Git config/hooks/filter behavior | Implemented for local bundle operations: invoke Git with argument arrays, clear inherited Git environment, disable system/global config and prompts, use an empty template, avoid network commands, and use private scratch/staging directories. Repository-local config is inspected only for eligibility checks; hooks and filters are not run. |
 | Snapshot corruption or tampering | SHA-256 integrity checks, immutable finalized snapshots, offline verify, optional future signatures. Hashes alone do not authenticate data. |
 | Partial writes after crash | Implemented: staging directories, manifest-last protocol, file/directory sync requests, atomic same-filesystem no-replace rename, and preserved operation data. Post-rename sync failures are returned as published with uncertain durability. Staging resume/cleanup is not implemented. |
 | Data loss from restore/sync conflicts or destructive mirror behavior | Dry-run, destination identity confirmation, new-repository default, explicit conflict/deletion policy, audit report, never silently force push. |
-| Rate-limit response interpreted as complete backup | Durable page checkpoints, explicit incomplete status, rate-limit backoff, mark snapshot incomplete if any required page is missing. |
+| Rate-limit response interpreted as complete backup | GitHub export uses bounded retries and aborts before publication if any required page fails. Durable checkpoints and resume remain unimplemented. |
 | Sensitive data left in backups | Local snapshot source is user-selected; Unix vault files/directories are created `0600`/`0700`. Windows inherits ACLs. Encryption-at-rest remains an open design question. |
 | Compromised destination or API mismatch | Verify instance/version/capabilities and OpenAPI, least-privilege destination token, test against disposable instance, report unsupported fields. |
 | Malformed local snapshot manifest or accidental content change | Implemented: size/count limits; strict schema and UTC timestamp validation; path, digest, duplicate/collision, and version checks before payload reads; regular-file checks; lengths; and SHA-256 verification. |
@@ -49,3 +49,5 @@ This document describes both implemented MVP controls and planned controls. It d
 - Privacy-preserving diagnostic and redaction policy.
 
 The current local snapshot format does not preserve filesystem metadata or authenticate data. A local process with write access to both snapshot data and manifest can replace content and recompute hashes. Windows ACLs are inherited, not set by the application.
+
+GitHub raw bodies can contain secrets embedded in issue text or comments. They are retained verbatim and cannot be guaranteed secret-free. Environment tokens can leak through the host environment. See [authentication](AUTHENTICATION.md).

@@ -63,3 +63,17 @@ This is a focused initial comparison, not an exhaustive product survey. A later 
 - [Forgejo configuration and migration restrictions](https://forgejo.org/docs/latest/admin/config-cheat-sheet/)
 - [GitHub REST endpoint guide](https://docs.github.com/en/rest/guides)
 - [GitHub Actions and token security](https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication)
+
+
+## BUILD 003 verification, 2026-12-15
+
+The [versioning documentation](https://docs.github.com/en/rest/about-the-rest-api/api-versions)
+lists 2026-03-10 as supported. The [authentication guide](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api),
+[fine-grained permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens),
+[pagination guide](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api),
+[rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api),
+[best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api),
+[conditional requests](https://docs.github.com/en/rest/using-the-rest-api/using-conditional-requests-in-the-rest-api),
+and [Developer Program](https://docs.github.com/en/integrations/concepts/github-developer-program)
+were reviewed. The program and GitHub App authentication are optional and
+outside this implementation. See [provider details](GITHUB_PROVIDER.md).

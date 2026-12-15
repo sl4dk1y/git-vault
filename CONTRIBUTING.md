@@ -1,8 +1,8 @@
 # Contributing
 
-> **Pre-alpha:** Git Vault is not production-ready. It has no encryption at rest, and provider integration is not implemented.
+> **Pre-alpha:** Git Vault is not production-ready. It has no encryption at rest, and live GitHub compatibility remains unverified.
 
-Thanks for your interest. The project implements local snapshots and restore, plus offline Git bundle backup and bare mirror restore. Provider integration remains in design/build planning. Please discuss substantial format or security changes before implementing them.
+Thanks for your interest. The project implements local snapshots and restore, plus offline Git bundle backup and bare mirror restore. GitHub metadata export is implemented; Forgejo integration remains planned. Please discuss substantial format or security changes before implementing them.
 
 ## Development setup
 
