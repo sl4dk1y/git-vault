@@ -871,7 +871,14 @@ mod tests {
         );
 
         let restored = restore_repository(&vault, &snapshot.id, &destination, false).unwrap();
-        assert_eq!(restored.state, RestoreState::Published);
+        assert_eq!(
+            restored.state,
+            if cfg!(windows) {
+                RestoreState::PublishedWithUncertainDurability
+            } else {
+                RestoreState::Published
+            }
+        );
         assert_eq!(ref_map(&ctx, &destination), refs_before);
         assert_eq!(
             text_output(
