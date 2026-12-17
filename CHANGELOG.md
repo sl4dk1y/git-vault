@@ -4,6 +4,9 @@ All notable changes are recorded here. This project has not made a release.
 
 ## Unreleased
 
+- Record authenticated and anonymous LIVE TEST 002 validation and its coverage limits.
+- Fix local validation of restored GitHub paths and add safe stage diagnostics.
+
 - Fixed Link parsing across multiple fields and added offline checks for GitHub inventory, raw JSON and normalized records.
 - Added read-only GitHub discovery and bounded metadata export, with raw response preservation and version 4 snapshots.
 - Bounded Git subprocess output collection when descendants retain pipes.

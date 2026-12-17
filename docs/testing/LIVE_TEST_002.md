@@ -99,3 +99,49 @@ credential redaction. These tests do not establish authenticated live success.
 
 Run the hidden-input command above from the updated branch after rebuilding.
 The retry report uses a new filename and cannot overwrite the previous report.
+
+## Successful owner-run validation
+
+The retry completed with all 11 stages passed. Authentication and discovery
+succeeded for repository ID 1496845874. All control comparisons and the
+anonymous/authenticated count and normalized comparisons matched.
+
+| Export | Snapshot | Duration | Payload bytes |
+| --- | --- | ---: | ---: |
+| Authenticated | `6ff8e44c-0ca9-42e1-8b7a-41e56afaf999` | 3.877 s | 346,947 |
+| Anonymous | `9dce1f2e-a0a6-4962-ab47-5a1276b0f9ec` | 3.614 s | 346,888 |
+
+These are single observations and do not establish a performance benchmark.
+Both exports contained seven raw pages. Normalized counts were one repository,
+seven issues, seven pull requests, three issue comments, 22 labels, two
+milestones and zero releases. The Issues API returned 14 entries including
+seven pull requests.
+
+Offline verification, local restore, restored hashes and semantic rejection
+passed. Invalid authentication and anonymous listing returned exit 6.
+Invalid-token backup published no snapshot. The credential audit passed.
+The final repeated invocation refused to overwrite the existing successful
+report, as intended.
+
+Live multi-page pagination, nonempty releases and release assets remain
+unverified. Local restore extracts snapshot files and does not restore GitHub
+resources. SHA-256 detects integrity mismatches and cannot authenticate a
+coherently replaced snapshot. `cargo-audit` remains unavailable; Issue #6
+tracks the blocker.
+
+## Issue review
+
+Issue #1's read-only provider, credential redaction and visibility-boundary
+mock tests satisfy its acceptance criteria. The live discovery result covers
+only repositories visible to the supplied credential. Recommend closing #1
+after PR #14 merges.
+
+Issue #2's fixtures cover pagination, rate limits, partial failures and
+unknown fields. Incomplete inventories are rejected before publication.
+The provider documentation describes release asset metadata and visibility
+limits and PR fidelity limitations. Recommend closing #2 after PR #14 merges.
+Live multi-page and nonempty release coverage remain follow-up validation
+opportunities. No resumable checkpoint or remote restore is implemented.
+
+The BUILD 003 milestone remains open. Review its remaining issues before
+closing the milestone.
