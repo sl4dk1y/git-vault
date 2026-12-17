@@ -1,6 +1,6 @@
 # GitHub read-only provider
 
-Git Vault reads selected GitHub REST resources from `https://api.github.com`. It never writes to GitHub. No live GitHub API calls were used to validate BUILD 003; automated tests use a local mock server.
+Git Vault reads selected GitHub REST resources from `https://api.github.com`. It never writes to GitHub. BUILD 003 automated tests use a local mock server. See [LIVE TEST 001](testing/LIVE_TEST_001.md) for subsequent anonymous API validation and coverage limits.
 
 ## Commands
 

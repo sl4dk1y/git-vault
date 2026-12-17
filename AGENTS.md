@@ -17,12 +17,12 @@
 - GitHub is a read-only source. Never alter Forgejo/Gitea Mirror/Zerobyte or other existing projects.
 - Do not publish, create a remote repository, commit, push, or release without explicit approval.
 - Do not install system components without explicit approval.
-- The project name remains provisional; do not rename it without owner review.
+- The owner confirmed the Git Vault name and Apache-2.0 license.
 
 ## Git Vault repository workflow
 
 - The owner has authorized repository-local branches and commits, fetch/push, GitHub Issues, labels, milestones, Pull Requests, Actions checks, and public source publication to `sl4dk1y/git-vault`. This permission applies only to this repository; never apply it to another project or repository.
-- Use `main` as the base branch. Name work branches `feature/*`, `fix/*`, `docs/*`, `chore/*`, or `audit/*`.
+- Use `main` as the base branch. Name work branches `feature/*`, `fix/*`, `docs/*`, `chore/*`, or `audit/*`. The owner approved `test/github-live-validation` for LIVE TEST 001.
 - Use Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`, `build:`, `ci:`, `chore:`). Commit messages, PRs, and issues are English; owner reports are Russian.
 - Review the explicit staged file list and staged diff before each commit. Never use `git add .`.
 - Do not rewrite published history, force push, delete remote branches, merge PRs, create tags/releases, publish crates or images, alter repository visibility/security settings, or modify existing infrastructure.

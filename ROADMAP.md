@@ -20,10 +20,33 @@ This roadmap is directional and subject to owner review.
 - Verify stored refs, commit IDs, Git object format, bundle integrity, and restored object connectivity.
 - Remaining hardening: validate durability and filesystem edge cases on Linux and Windows; local CI results are not a substitute for running those platforms.
 
-## Build 003 — provider boundary (GitHub implementation ready for review)
+## BUILD 003 — GitHub Read-Only Provider (implemented)
 
-1. Implement GitHub read-only discovery and metadata export with pagination, rate-limit handling, and raw payload retention.
-2. Implement Forgejo capability discovery and opt-in metadata restore; test against a disposable, version-pinned instance.
-3. Add conflict reports, resumable synchronization, provider integration tests, and operational documentation.
+Read-only discovery and bounded metadata export with pagination, rate-limit
+handling and raw payload retention.
 
-Each phase should preserve the invariant that GitHub is never mutated and that restore writes are explicit and auditable.
+## LIVE TEST 001 — Anonymous GitHub API Validation
+
+See [validation results](docs/testing/LIVE_TEST_001.md) for coverage and limits.
+
+## LIVE TEST 002 — Authenticated Validation
+
+Validate authenticated discovery with a restricted read-only credential when authorized.
+
+## BUILD 004 — Remote GitHub Backup Pipeline
+
+Planned.
+
+## BUILD 005 — Forgejo Integration
+
+Planned capability discovery and opt-in metadata restore against a disposable instance.
+
+## BUILD 006 — Incremental Backup
+
+Planned.
+
+## BUILD 007 — Docker and Automation
+
+Planned.
+
+GitHub remains read-only throughout these phases.
