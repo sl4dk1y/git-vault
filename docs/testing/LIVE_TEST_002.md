@@ -1,0 +1,77 @@
+# LIVE TEST 002 — Authenticated GitHub validation
+
+Status: prepared. Authenticated results require a local owner-run session.
+Baseline: merge of PR #13. BUILD 004 remains deferred.
+
+## Run locally
+
+Use a fine-grained PAT restricted to `sl4dk1y/git-vault` with read access to
+Metadata, Issues, Pull requests and Contents. Use a short expiration. Ensure
+the token has no access to private repositories. Repository discovery is
+limited to what GitHub exposes to the token. The CLI lists repositories
+visible to the token; the harness makes no further requests to other repos.
+
+From the repository root, build and run the offline checks first.
+
+```sh
+cargo build --workspace --locked
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_live_authenticated.py'
+```
+
+In a private interactive **zsh** terminal, enter the PAT at the hidden prompt.
+The subshell keeps the variable out of the parent environment. Disable shell
+tracing before entering it. The report path must be new.
+
+```zsh
+(
+  set +x
+  read -rs 'GIT_VAULT_GITHUB_TOKEN?GitHub PAT: '
+  print
+  export GIT_VAULT_GITHUB_TOKEN
+  PYTHONDONTWRITEBYTECODE=1 python3 scripts/live_authenticated.py \
+    --report "$HOME/git-vault-live-002.json"
+  unset GIT_VAULT_GITHUB_TOKEN
+)
+```
+
+The token is supplied through the child environment only. Do not paste it into
+a command, chat, or a file. Avoid shared machines and debugging traces. The
+script uses a private temporary directory, checks CLI output and snapshot
+files for the supplied token, and removes its temporary files on exit. A
+crash or forced termination may leave temporary data; inspect and remove it
+securely. Snapshots can contain sensitive repository text.
+
+The JSON report contains counts, snapshot IDs, timings and pass/fail flags.
+It excludes raw API bodies, login and token. Review it before sharing its
+contents with Codex for analysis. On failure it may contain partial results.
+A mismatch can reflect changes between requests or authorization-dependent
+fields. A failed run must be investigated before claiming success.
+
+## Scope
+
+The harness exercises authenticated identity and discovery, public repository
+lookup, authenticated and anonymous exports, independent read-only control
+GETs, local verification and restore with the token removed, a rehashed
+normalized-record mutation on a copy, and invalid-token and missing-token
+errors. It does not measure HTTP retry counts. Mock tests cover retry policy.
+Live pagination and nonempty comments, releases and assets depend on the
+target repository's current contents. Empty resources do not establish
+nonempty coverage. SHA-256 provides integrity checks and does not authenticate
+a snapshot against coordinated replacement.
+
+Issues #1 and #2 remain open until the owner reviews live results. Issue #6
+tracks the dependency audit when cargo-audit is unavailable.
+
+## Preparation checks
+
+On baseline `baca131841b8f5b6ce9520fa1147021c43773de1`, formatting,
+Clippy, workspace tests and build passed on macOS. Four offline harness tests
+passed. A local anonymous snapshot verified cleanly without a token. A separate
+copy with a changed normalized ID and updated file hash and size was rejected
+with the inconsistent GitHub metadata payloads error (exit 3). The original
+snapshot was unchanged. This establishes semantic checking for that mutation.
+
+The missing-token guard returned exit 2 without creating a report.
+`cargo-audit` was unavailable; Issue #6 remains open. No advisory conclusion
+was made. Authenticated access, actual PAT leakage checks and live comparisons
+remain pending the owner-run session.
