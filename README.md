@@ -10,7 +10,7 @@ The local snapshot and restore engine and offline Git bundle flow are implemente
 
 - Research and design: initial findings are recorded in [`docs/RESEARCH.md`](docs/RESEARCH.md) and the related design documents.
 - Implementation: local directory snapshot creation, listing, status, verification, and no-clobber restore are available. Git repositories can be backed up and restored offline as bare mirrors. GitHub metadata export is available using read-only REST requests.
-- Project name: provisional. An existing GitHub repository uses the exact name `git-vault`; see the name check in the research report. The owner must resolve naming before publication.
+- Project name: Git Vault, confirmed by the owner.
 - License: Apache License 2.0. See the [license text](LICENSE).
 
 ## Build
