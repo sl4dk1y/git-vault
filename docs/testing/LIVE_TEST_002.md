@@ -1,6 +1,6 @@
 # LIVE TEST 002 — Authenticated GitHub validation
 
-Status: prepared. Authenticated results require a local owner-run session.
+Status: in progress. The first owner-run authenticated session failed in the harness.
 Baseline: merge of PR #13. BUILD 004 remains deferred.
 
 ## Run locally
@@ -29,7 +29,7 @@ tracing before entering it. The report path must be new.
   print
   export GIT_VAULT_GITHUB_TOKEN
   PYTHONDONTWRITEBYTECODE=1 python3 scripts/live_authenticated.py \
-    --report "$HOME/git-vault-live-002.json"
+    --report "$HOME/git-vault-live-002-retry.json"
   unset GIT_VAULT_GITHUB_TOKEN
 )
 ```
@@ -74,4 +74,28 @@ snapshot was unchanged. This establishes semantic checking for that mutation.
 The missing-token guard returned exit 2 without creating a report.
 `cargo-audit` was unavailable; Issue #6 remains open. No advisory conclusion
 was made. Authenticated access, actual PAT leakage checks and live comparisons
-remain pending the owner-run session.
+remain pending a successful owner-run session.
+
+## First authenticated run and harness correction
+
+The owner confirmed successful PAT authentication, repository discovery,
+repository ID 1496845874, authenticated and anonymous exports, all control
+comparisons, and matching normalized records and counts. The final status
+was failed before offline restore, semantic verification and negative results
+were recorded.
+
+Reproduction with a real anonymous v4 snapshot showed that restore creates
+`DEST/github/records.json` and `DEST/github/raw/...`. The harness incorrectly
+removed the `github/` prefix and attempted to read `DEST/records.json`.
+This raised FileNotFoundError after a successful restore. The correct path's
+SHA-256 matched the manifest. The harness now retains the prefix and checks
+the entire restored file inventory and hashes.
+
+Each stage records a status. Failures report fixed diagnostic codes, the last
+completed stage, the failed stage and a CLI exit code where applicable.
+Raw process output and exception messages are excluded. Mock integration tests
+cover a complete run, restore failure, hash mismatch, control mismatch and
+credential redaction. These tests do not establish authenticated live success.
+
+Run the hidden-input command above from the updated branch after rebuilding.
+The retry report uses a new filename and cannot overwrite the previous report.

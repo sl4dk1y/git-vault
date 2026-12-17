@@ -135,14 +135,192 @@ def semantic_copy(vault, dest, sid):
     return dest
 
 
-def main():
+class ValidationError(Exception):
+    """Only fixed diagnostic codes and numeric CLI exits may reach the report."""
+    def __init__(self, code, cli_exit_code=None):
+        super().__init__(code)
+        self.code = code
+        self.cli_exit_code = cli_exit_code
+
+
+def require(condition, code):
+    if not condition:
+        raise ValidationError(code)
+
+
+STAGES = ("authentication", "discovery", "authenticated_export", "anonymous_export",
+          "control_comparison", "export_comparison", "offline_verify", "restore",
+          "semantic_verify", "negative_auth", "credential_audit")
+
+
+class Progress:
+    def __init__(self, report):
+        self.report = report
+        report.update(status="incomplete", last_completed_stage=None, failed_stage=None,
+                      error_type=None, error_code=None, cli_exit_code=None,
+                      stages={stage: "pending" for stage in STAGES})
+
+    def stage(self, name, action):
+        self.report["stages"][name] = "running"
+        try:
+            result = action()
+        except (Exception, KeyboardInterrupt) as exc:
+            self.report["stages"][name] = "failed"
+            if isinstance(exc, ValidationError):
+                kind, code, cli = "validation", exc.code, exc.cli_exit_code
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                kind, code, cli = "process", "timeout", None
+            elif isinstance(exc, FileNotFoundError):
+                kind, code, cli = "filesystem", "file_missing", None
+            elif isinstance(exc, OSError):
+                kind, code, cli = "io", "io_error", None
+            elif isinstance(exc, (ValueError, KeyError, TypeError, IndexError)):
+                kind, code, cli = "data", "invalid_data", None
+            else:
+                kind, code, cli = "internal", "unexpected_error", None
+            self.report.update(status="failed", failed_stage=name, error_type=kind,
+                               error_code=code, cli_exit_code=cli)
+            raise
+        self.report["stages"][name] = "passed"
+        self.report["last_completed_stage"] = name
+        return result
+
+
+def compare_restored(dest, manifest):
+    expected = set()
+    for entry in manifest["files"]:
+        relative = Path(entry["path"])
+        require(not relative.is_absolute() and ".." not in relative.parts
+                and bool(relative.parts) and relative.parts[0] == "github", "invalid_payload_path")
+        expected.add(relative)
+        file = dest / relative
+        require(file.is_file(), "restored_file_missing")
+        data = file.read_bytes()
+        require(len(data) == entry["size"] and digest(data) == entry["sha256"],
+                "restored_hash_mismatch")
+    actual = {p.relative_to(dest) for p in dest.rglob("*") if p.is_file()}
+    require(actual == expected, "restored_inventory_mismatch")
+
+
+def execute(binary, root, token, report, progress):
+    secret = token.encode()
+    offline = clean_env()
+    authenticated = dict(offline, **{TOKEN: token})
+
+    def call(arguments, env=offline):
+        result = run(binary, arguments, env)
+        if secret in result.stdout + result.stderr:
+            raise ValidationError("credential_leak")
+        if result.returncode:
+            raise ValidationError("cli_failed", result.returncode)
+        return result.stdout
+
+    def authenticate():
+        status = call(["github", "auth", "status"], authenticated)
+        require(status.startswith(b"Authenticated as ") and
+                bool(status.removeprefix(b"Authenticated as ").strip()), "identity_missing")
+        report["authenticated"] = True
+
+    def discover():
+        repos = json.loads(call(["github", "repos", "list"], authenticated))
+        require(any(r["id"] == REPO_ID for r in repos), "target_not_discovered")
+        repo = json.loads(call(["github", "repo", "show", "--repo", REPO], authenticated))
+        require(repo["id"] == REPO_ID and repo["default_branch"] == "main",
+                "repository_mismatch")
+        report.update(discovery_target_found=True, repository_id=REPO_ID, default_branch="main")
+
+    def export(mode, env):
+        vault = root / mode
+        call(["init", "--vault", vault])
+        start = time.monotonic()
+        output = call(["github", "metadata", "backup", "--repo", REPO, "--vault", vault], env)
+        elapsed = round(time.monotonic() - start, 3)
+        audit_tree(vault, secret)
+        sid, path, manifest = snapshot(vault, output)
+        report[mode] = dict(inspect(path, manifest), snapshot_id=sid, seconds=elapsed)
+        return vault, sid, path, manifest
+
+    progress.stage("authentication", authenticate)
+    progress.stage("discovery", discover)
+    vault, sid, path, manifest = progress.stage(
+        "authenticated_export", lambda: export("authenticated", authenticated))
+    _, _, anon_path, _ = progress.stage("anonymous_export", lambda: export("anonymous", offline))
+
+    def controls():
+        matches = compare_controls(path, manifest, token)
+        report["control_matches"] = matches
+        require(all(matches.values()), "control_mismatch")
+
+    def compare_exports():
+        fields = ("resource", "id", "number", "name", "title", "state", "tag_name")
+        def comparable(p):
+            records = json.loads((p / "data/github/records.json").read_bytes())["records"]
+            return sorted(tuple(str(r.get(k)) for k in fields) for r in records)
+        report["anonymous_normalized_match"] = comparable(path) == comparable(anon_path)
+        report["anonymous_counts_match"] = (report["authenticated"]["raw_counts"] ==
+                                             report["anonymous"]["raw_counts"])
+        require(report["anonymous_normalized_match"] and report["anonymous_counts_match"],
+                "export_mismatch")
+
+    progress.stage("control_comparison", controls)
+    progress.stage("export_comparison", compare_exports)
+    progress.stage("offline_verify", lambda: call(["verify", "--vault", vault, "--snapshot", sid]))
+
+    def restore():
+        dest = root / "restore"
+        args = ["restore", "--vault", vault, "--snapshot", sid, "--destination", dest]
+        call(args + ["--dry-run"])
+        require(not dest.exists(), "dry_run_created_destination")
+        call(args)
+        compare_restored(dest, manifest)
+        repeat = run(binary, args, offline)
+        require(secret not in repeat.stdout + repeat.stderr, "credential_leak")
+        if repeat.returncode == 0:
+            raise ValidationError("overwrite_allowed", repeat.returncode)
+        report["offline_verify_restore"] = True
+
+    def semantic():
+        broken = semantic_copy(vault, root / "semantic-copy", sid)
+        result = run(binary, ["verify", "--vault", broken, "--snapshot", sid], offline)
+        require(secret not in result.stdout + result.stderr, "credential_leak")
+        report["semantic_rejected"] = (result.returncode == 3 and
+            b"inconsistent GitHub metadata payloads" in result.stderr)
+        if not report["semantic_rejected"]:
+            raise ValidationError("semantic_check_failed", result.returncode)
+
+    def negative():
+        invalid = "invalid-live-test-002"
+        invalid_env = dict(offline, **{TOKEN: invalid})
+        def expect_denied(args, env):
+            result = run(binary, args, env)
+            require(secret not in result.stdout + result.stderr and
+                    invalid.encode() not in result.stdout + result.stderr, "credential_leak")
+            if result.returncode != 6:
+                raise ValidationError("unexpected_exit", result.returncode)
+            return result.returncode
+        report["invalid_auth_exit"] = expect_denied(["github", "auth", "status"], invalid_env)
+        report["anonymous_list_exit"] = expect_denied(["github", "repos", "list"], offline)
+        negative_vault = root / "negative"
+        call(["init", "--vault", negative_vault])
+        expect_denied(["github", "metadata", "backup", "--repo", REPO,
+                       "--vault", negative_vault], invalid_env)
+        require(not any((negative_vault / "snapshots").iterdir()), "unexpected_publication")
+        report["invalid_backup_rejected"] = True
+
+    progress.stage("restore", restore)
+    progress.stage("semantic_verify", semantic)
+    progress.stage("negative_auth", negative)
+    progress.stage("credential_audit", lambda: audit_tree(root, secret))
+
+
+def main(argv=None):
     if not __debug__:
         print("Run without Python optimization.")
         return 2
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/git-vault")
     parser.add_argument("--report", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     token = os.environ.get(TOKEN, "")
     if not token:
         print("Set GIT_VAULT_GITHUB_TOKEN securely in this terminal first.")
@@ -150,99 +328,27 @@ def main():
     if args.report.exists():
         print("Report destination already exists.")
         return 2
-    binary = args.binary.resolve()
-    offline = clean_env()
-    authenticated = dict(offline, **{TOKEN: token})
-    report = {"test": "LIVE TEST 002", "status": "incomplete"}
+    report = {"test": "LIVE TEST 002"}
+    progress = Progress(report)
     try:
-        # Temporary directory is private by default. Raw data is never included in the report.
         with tempfile.TemporaryDirectory(prefix="git-vault-live-002-") as tmp:
-            root = Path(tmp)
-            def call(arguments, env=offline):
-                result = run(binary, arguments, env)
-                checked(result, token.encode())
-                return result.stdout
-            status = call(["github", "auth", "status"], authenticated)
-            assert status.startswith(b"Authenticated as ")
-            login = status.decode().strip().removeprefix("Authenticated as ")
-            repos = json.loads(call(["github", "repos", "list"], authenticated))
-            assert any(r["id"] == REPO_ID for r in repos)
-            repo = json.loads(call(["github", "repo", "show", "--repo", REPO], authenticated))
-            assert repo["id"] == REPO_ID and repo["default_branch"] == "main"
-            report.update(authenticated=True, identity_verified=bool(login),
-                          discovery_target_found=True, repository_id=REPO_ID, default_branch="main")
-            snapshots = {}
-            for mode, env in (("authenticated", authenticated), ("anonymous", offline)):
-                vault = root / mode
-                call(["init", "--vault", vault])
-                start = time.monotonic()
-                output = call(["github", "metadata", "backup", "--repo", REPO, "--vault", vault], env)
-                elapsed = round(time.monotonic() - start, 3)
-                audit_tree(vault, token.encode())
-                sid, path, manifest = snapshot(vault, output)
-                report[mode] = dict(inspect(path, manifest), snapshot_id=sid, seconds=elapsed)
-                snapshots[mode] = (vault, sid, path, manifest)
-            vault, sid, path, manifest = snapshots["authenticated"]
-            report["control_matches"] = compare_controls(path, manifest, token)
-            anon_path = snapshots["anonymous"][2]
-            auth_records = json.loads((path / "data/github/records.json").read_bytes())["records"]
-            anon_records = json.loads((anon_path / "data/github/records.json").read_bytes())["records"]
-            def comparable(records):
-                fields = ("resource", "id", "number", "name", "title", "state", "tag_name")
-                return sorted(tuple(str(r.get(k)) for k in fields) for r in records)
-            report["anonymous_normalized_match"] = comparable(auth_records) == comparable(anon_records)
-            report["anonymous_counts_match"] = (report["authenticated"]["raw_counts"] ==
-                                                  report["anonymous"]["raw_counts"])
-            for p in (path, snapshots["anonymous"][2]):
-                audit_tree(p, token.encode())
-            call(["verify", "--vault", vault, "--snapshot", sid])
-            dest = root / "restore"
-            call(["restore", "--vault", vault, "--snapshot", sid, "--destination", dest, "--dry-run"])
-            assert not dest.exists()
-            call(["restore", "--vault", vault, "--snapshot", sid, "--destination", dest])
-            for f in manifest["files"]:
-                assert digest((dest / Path(f["path"]).relative_to("github")).read_bytes()) == f["sha256"]
-            repeat = run(binary, ["restore", "--vault", vault, "--snapshot", sid, "--destination", dest], offline)
-            checked_leak = token.encode() not in repeat.stdout + repeat.stderr
-            assert repeat.returncode != 0 and checked_leak
-            report["offline_verify_restore"] = True
-            broken = semantic_copy(vault, root / "semantic-copy", sid)
-            result = run(binary, ["verify", "--vault", broken, "--snapshot", sid], offline)
-            if token.encode() in result.stdout + result.stderr:
-                raise RuntimeError("credential leakage detected")
-            report["semantic_rejected"] = (result.returncode == 3 and b"inconsistent GitHub metadata payloads" in result.stderr)
-            assert report["semantic_rejected"]
-            invalid_env = dict(offline, **{TOKEN: "invalid-live-test-002"})
-            bad = run(binary, ["github", "auth", "status"], invalid_env)
-            if token.encode() in bad.stdout + bad.stderr:
-                raise RuntimeError("credential leakage detected")
-            assert b"invalid-live-test-002" not in bad.stdout + bad.stderr
-            report["invalid_auth_exit"] = bad.returncode
-            assert bad.returncode == 6
-            missing = run(binary, ["github", "repos", "list"], offline)
-            assert token.encode() not in missing.stdout + missing.stderr
-            report["anonymous_list_exit"] = missing.returncode
-            assert missing.returncode == 6
-            negative_vault = root / "negative"
-            call(["init", "--vault", negative_vault])
-            failed_backup = run(binary, ["github", "metadata", "backup", "--repo", REPO,
-                                         "--vault", negative_vault], invalid_env)
-            if token.encode() in failed_backup.stdout + failed_backup.stderr or b"invalid-live-test-002" in failed_backup.stdout + failed_backup.stderr:
-                raise RuntimeError("credential leakage detected")
-            assert failed_backup.returncode == 6
-            assert not any((negative_vault / "snapshots").iterdir())
-            report["invalid_backup_rejected"] = True
-            report["status"] = "completed"
+            execute(args.binary.resolve(), Path(tmp), token, report, progress)
+        report["status"] = "completed"
     except (Exception, KeyboardInterrupt):
-        # Exception messages can contain response bodies or headers.
-        report["status"] = "failed"
+        if report["failed_stage"] is None:
+            report.update(status="failed", error_type="internal", error_code="unexpected_error")
     encoded = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
     if token.encode() in encoded:
         print("Credential leakage detected; report withheld.")
         return 1
-    with args.report.open("xb") as file:
-        file.write(encoded)
-    print("Sanitized report written." if report["status"] == "completed" else "Validation failed; sanitized partial report written.")
+    try:
+        with args.report.open("xb") as file:
+            file.write(encoded)
+    except OSError:
+        print("Could not create report.")
+        return 1
+    print("Sanitized report written." if report["status"] == "completed" else
+          "Validation failed; sanitized partial report written.")
     return 0 if report["status"] == "completed" else 1
 
 
