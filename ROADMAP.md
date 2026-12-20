@@ -31,7 +31,8 @@ See [validation results](docs/testing/LIVE_TEST_001.md) for coverage and limits.
 
 ## LIVE TEST 002 — Authenticated Validation
 
-Validate authenticated discovery with a restricted read-only credential when authorized.
+Completed for the target repository with a restricted read-only credential.
+See [validation results and limits](docs/testing/LIVE_TEST_002.md).
 
 ## BUILD 004 — Remote GitHub Backup Pipeline
 

@@ -1,6 +1,6 @@
 # GitHub read-only provider
 
-Git Vault reads selected GitHub REST resources from `https://api.github.com`. It never writes to GitHub. BUILD 003 automated tests use a local mock server. See [LIVE TEST 001](testing/LIVE_TEST_001.md) for subsequent anonymous API validation and coverage limits.
+Git Vault reads selected GitHub REST resources from `https://api.github.com`. It never writes to GitHub. BUILD 003 automated tests use a local mock server. See [LIVE TEST 001](testing/LIVE_TEST_001.md) for anonymous API validation and [LIVE TEST 002](testing/LIVE_TEST_002.md) for authenticated validation and coverage limits.
 
 ## Commands
 
@@ -28,7 +28,9 @@ Repository listing requires a token and returns only repositories visible to it.
 | `GET /repos/{owner}/{repo}/pulls` | Pull requests |
 | `GET /repos/{owner}/{repo}/releases`, `/releases/{id}/assets` | Contents |
 
-Issues and pull requests include open and closed records. Pull request entries in the Issues response remain in the raw page and are excluded from normalized issues. Repository-level issue comments include comments on pull requests. Assets are recorded as metadata only. Reviews, review comments, timeline events, reactions, binary assets, Actions data, packages, projects, wikis, LFS, and Git objects are outside this export. Visibility, organization policy, token permissions, and GitHub's treatment of drafts may limit results.
+Issues and pull requests include open and closed records. Pull request entries in the Issues response remain in the raw page and are excluded from normalized issues. Repository-level issue comments include comments on pull requests. Assets are recorded as metadata only. Asset bytes, upload availability and
+original asset URLs cannot be guaranteed on restore. PR records do not restore
+original authors, numbers, timestamps, review state or branch relationships. Reviews, review comments, timeline events, reactions, binary assets, Actions data, packages, projects, wikis, LFS, and Git objects are outside this export. Visibility, organization policy, token permissions, and GitHub's treatment of drafts may limit results.
 
 ## Transport and completeness
 
