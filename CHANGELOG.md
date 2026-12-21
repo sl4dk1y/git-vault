@@ -23,3 +23,7 @@ All notable changes are recorded here. This project has not made a release.
 - Forgejo integration and synchronization remain unimplemented.
 - Added initial Rust workspace and cross-platform CI workflow.
 - Added research, requirements, architecture, backup format, API capability, threat model, and project governance documents.
+
+## BUILD 004
+
+- Add unified GitHub backup, bounded release downloads, version 5 verification and offline restore.

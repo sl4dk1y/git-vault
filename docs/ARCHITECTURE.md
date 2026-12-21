@@ -82,3 +82,9 @@ the original body separately. Time formats UTC timestamps. See
 [ADR 0007](adr/0007-github-http-client.md) and
 [ADR 0008](adr/0008-github-metadata-snapshots.md).
 No database or persistent credential store is used.
+
+## Unified GitHub pipeline
+
+The CLI coordinates the Git and GitHub providers, then passes their outputs to storage for one staged transaction. No database or new HTTP SDK is required. The Git crate adds the existing transitive base64 dependency for the GitHub HTTPS authorization header. See [ADR 0009](adr/0009-unified-github-snapshots.md) and [ADR 0010](adr/0010-github-transport-and-assets.md).
+
+See [dependency advisory review](DEPENDENCY_AUDIT.md) for the repeatable check.

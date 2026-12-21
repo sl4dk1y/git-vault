@@ -57,3 +57,7 @@ Official documentation checked 2026-12-15.
 - [HTTP Link serialization, RFC 8288](https://www.rfc-editor.org/rfc/rfc8288)
 - [Best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api), [conditional requests](https://docs.github.com/en/rest/using-the-rest-api/using-conditional-requests-in-the-rest-api)
 - [Troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)
+
+## Unified backup
+
+The separate metadata export remains available. The unified command additionally captures a Git mirror and streams all listed release assets under explicit limits. Download redirects omit authorization. See [unified backup](REMOTE_BACKUP.md) for coverage and failure policy.

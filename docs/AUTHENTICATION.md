@@ -34,3 +34,7 @@ References checked 2026-12-15: [authentication](https://docs.github.com/en/rest/
 [GitHub App authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/about-authentication-with-a-github-app),
 [GitHub Developer Program](https://docs.github.com/en/integrations/concepts/github-developer-program).
 The developer program is optional and is not required for this client.
+
+## Git transport
+
+The optional `GIT_VAULT_GITHUB_TOKEN` is used for GitHub API requests and the isolated Git clone. Git receives a process-local, host-scoped authorization header. Use a short-lived fine-grained token with Contents, Issues and Pull requests read permissions and repository metadata access. Git redirects are disabled. Do not supply credentials in URLs or arguments. Authenticated live validation requires separate owner authorization.

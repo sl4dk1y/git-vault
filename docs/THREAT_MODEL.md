@@ -51,3 +51,7 @@ This document describes both implemented MVP controls and planned controls. It d
 The current local snapshot format does not preserve filesystem metadata or authenticate data. A local process with write access to both snapshot data and manifest can replace content and recompute hashes. Windows ACLs are inherited, not set by the application.
 
 GitHub raw bodies can contain secrets embedded in issue text or comments. They are retained verbatim and cannot be guaranteed secret-free. Environment tokens can leak through the host environment. See [authentication](AUTHENTICATION.md).
+
+## Remote capture boundary
+
+Git uses an isolated configuration and HTTPS-only transport with redirects disabled. Authorization is process-local and never intentionally persisted. Asset redirects use a fixed host allowlist and omit authorization. Untrusted filenames never select output paths. Size limits and complete inventory checks reject partial captures. Hashes do not authenticate a maliciously rewritten snapshot. See ADR 0010 for process-environment exposure and limitations.

@@ -36,7 +36,7 @@ See [validation results and limits](docs/testing/LIVE_TEST_002.md).
 
 ## BUILD 004 — Remote GitHub Backup Pipeline
 
-Planned.
+Unified GitHub capture and offline restore implemented on the feature branch. Completion requires review, successful CI and owner-approved merge. See [coverage](docs/REMOTE_BACKUP.md).
 
 ## BUILD 005 — Forgejo Integration
 
