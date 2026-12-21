@@ -442,9 +442,11 @@ dependencies = [
  "base64 0.22.1",
  "git-vault-core",
  "git-vault-storage",
+ "libc",
  "sha2",
  "tempfile",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -9,12 +9,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+mod process;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -206,10 +207,7 @@ pub fn capture_github_bundle(
         Err(env::VarError::NotPresent) => None,
     };
     let output = git.run_network(&scratch, args, token.as_deref())?;
-    if !output.status.success() || output.truncated {
-        // Git diagnostics can contain server-controlled text and credentials.
-        return Err(Error::Git("GitHub mirror clone failed".into()));
-    }
+    ensure_clone_success(&output)?;
     let (bundle, metadata) = prepare_bundle(&mirror, &scratch, &git)?;
     verify_bundle(&git, &bundle, &metadata.object_format, Some(&metadata))?;
     Ok((bundle, metadata))
@@ -735,10 +733,9 @@ impl GitContext {
         if let Some(root) = env::var_os("SYSTEMROOT") {
             command.env("SYSTEMROOT", root);
         }
-        let mut child = command
-            .spawn()
+        let child = process::spawn(&mut command)
             .map_err(|_| Error::Git("could not start GitHub mirror clone".into()))?;
-        collect_process_output(&mut child)
+        collect_process_output(child)
     }
 
     fn run(&self, cwd: &Path, args: Vec<OsString>) -> Result<CommandOutput> {
@@ -772,7 +769,7 @@ impl GitContext {
         if let Some(system_root) = env::var_os("SYSTEMROOT") {
             command.env("SYSTEMROOT", system_root);
         }
-        let mut child = command.spawn().map_err(|error| {
+        let child = process::spawn(&mut command).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Invalid("system Git was not found on PATH".into())
             } else {
@@ -782,7 +779,7 @@ impl GitContext {
                 ))
             }
         })?;
-        collect_process_output(&mut child)
+        collect_process_output(child)
     }
 
     fn checked(&self, label: &str, cwd: &Path, args: Vec<OsString>) -> Result<Vec<u8>> {
@@ -794,6 +791,14 @@ impl GitContext {
     }
 }
 
+fn ensure_clone_success(output: &CommandOutput) -> Result<()> {
+    // Git diagnostics can contain server-controlled text and credentials.
+    if !output.status.success() || output.truncated {
+        return Err(Error::Git("GitHub mirror clone failed".into()));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct CommandOutput {
     status: ExitStatus,
@@ -802,81 +807,56 @@ struct CommandOutput {
     truncated: bool,
 }
 
-fn collect_process_output(child: &mut Child) -> Result<CommandOutput> {
+fn collect_process_output(child: process::ManagedChild) -> Result<CommandOutput> {
     collect_process_output_with_timeout(child, COMMAND_TIMEOUT)
 }
 
 fn collect_process_output_with_timeout(
-    child: &mut Child,
+    mut child: process::ManagedChild,
     timeout: Duration,
 ) -> Result<CommandOutput> {
     let stdout = child
+        .child
         .stdout
         .take()
         .ok_or_else(|| Error::Git("Git stdout pipe was unavailable".into()))?;
     let stderr = child
+        .child
         .stderr
         .take()
         .ok_or_else(|| Error::Git("Git stderr pipe was unavailable".into()))?;
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = stdout_tx.send(read_capped(stdout));
-    });
-    thread::spawn(move || {
-        let _ = stderr_tx.send(read_capped(stderr));
-    });
+    let mut stdout = process::PipeReader::new(stdout)?;
+    let mut stderr = process::PipeReader::new(stderr)?;
     let started = Instant::now();
     let timeout_error =
         || Error::Git("Git command or output collection exceeded its timeout".into());
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let mut exited = false;
+    loop {
+        // Each read is nonblocking and bounded, including for inherited pipes.
+        let progress = stdout.poll()? | stderr.poll()?;
+        if !exited && child.exited()? {
+            child.terminate_group()?;
+            exited = true;
+        }
+        if exited && stdout.done() && stderr.done() {
+            break;
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(timeout_error());
         }
-        thread::sleep(Duration::from_millis(20).min(timeout.saturating_sub(started.elapsed())));
-    };
-    // A descendant can inherit the pipes after the primary process exits.
-    // Wait only until the same deadline. Readers may finish later when those pipes close.
-    let receive = |rx: mpsc::Receiver<io::Result<(Vec<u8>, bool)>>| {
-        rx.recv_timeout(timeout.saturating_sub(started.elapsed()))
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => timeout_error(),
-                RecvTimeoutError::Disconnected => {
-                    Error::Git("Git output reader terminated unexpectedly".into())
-                }
-            })?
-            .map_err(Error::Io)
-    };
-    let (stdout, stdout_truncated) = receive(stdout_rx)?;
-    let (stderr, stderr_truncated) = receive(stderr_rx)?;
+        if !progress {
+            thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())));
+        }
+    }
+    let status = child.reap(Duration::from_secs(2))?;
+    let (stdout, stdout_truncated) = stdout.finish();
+    let (stderr, stderr_truncated) = stderr.finish();
     Ok(CommandOutput {
         status,
         stdout,
         stderr,
         truncated: stdout_truncated || stderr_truncated,
     })
-}
-
-fn read_capped(mut reader: impl Read) -> io::Result<(Vec<u8>, bool)> {
-    let mut output = Vec::new();
-    let mut truncated = false;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let amount = reader.read(&mut buffer)?;
-        if amount == 0 {
-            break;
-        }
-        let available = MAX_CAPTURE_BYTES.saturating_sub(output.len());
-        let retained = amount.min(available);
-        output.extend_from_slice(&buffer[..retained]);
-        truncated |= retained < amount;
-    }
-    Ok((output, truncated))
 }
 
 fn command_failure(label: &str, output: &CommandOutput) -> Error {
@@ -955,39 +935,114 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inherited_pipe_helper() {
-        match env::var("GIT_VAULT_TEST_PIPE_MODE").as_deref() {
-            Ok("parent") => {
-                let mut child = Command::new(env::current_exe().unwrap())
-                    .args(["--exact", "tests::inherited_pipe_helper", "--nocapture"])
-                    .env("GIT_VAULT_TEST_PIPE_MODE", "descendant")
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .unwrap();
-                // The test process exits while the descendant still owns the pipes.
-                thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            Ok("descendant") => thread::sleep(Duration::from_secs(4)),
-            _ => {}
+    fn credential_failure_helper() {
+        use base64::Engine;
+        let expected = format!(
+            "Authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("x-access-token:synthetic-token")
+        );
+        if env::var("GIT_CONFIG_VALUE_2").as_deref() == Ok(expected.as_str()) {
+            panic!("synthetic Git diagnostic: {expected}");
         }
     }
 
     #[test]
-    fn inherited_pipes_cannot_extend_the_collection_deadline() {
-        let mut child = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "tests::inherited_pipe_helper", "--nocapture"])
-            .env("GIT_VAULT_TEST_PIPE_MODE", "parent")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+    fn network_failure_suppresses_git_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let git =
+            GitContext::with_binary(temp.path(), env::current_exe().unwrap().into_os_string())
+                .unwrap();
+        let output = git
+            .run_network(
+                temp.path(),
+                strings(&["--exact", "tests::credential_failure_helper"]),
+                Some("synthetic-token"),
+            )
             .unwrap();
-        let start = Instant::now();
-        let result = collect_process_output_with_timeout(&mut child, Duration::from_secs(1));
-        assert!(matches!(result, Err(Error::Git(_))));
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!output.status.success());
+        let error = ensure_clone_success(&output).unwrap_err().to_string();
+        assert!(!error.contains("synthetic-token"));
+        assert!(!error.contains("Basic"));
+    }
+
+    #[test]
+    fn process_helper() {
+        let Ok(mode) = env::var("GIT_VAULT_TEST_PROCESS_MODE") else {
+            return;
+        };
+        let marker = PathBuf::from(env::var_os("GIT_VAULT_TEST_MARKER").unwrap());
+        match mode.as_str() {
+            "parent-exit" | "parent-wait" => {
+                // The parent-exit case deliberately leaves a descendant holding the pipes.
+                #[allow(clippy::zombie_processes)]
+                let mut descendant = Command::new(env::current_exe().unwrap())
+                    .args(["--exact", "tests::process_helper", "--nocapture"])
+                    .env("GIT_VAULT_TEST_PROCESS_MODE", "descendant")
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                let start = Instant::now();
+                while !marker.exists() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if mode == "parent-wait" {
+                    let _ = descendant.wait();
+                }
+            }
+            "descendant" => {
+                fs::write(&marker, b"ready").unwrap();
+                thread::sleep(Duration::from_secs(2));
+                fs::write(marker.with_extension("escaped"), b"still running").unwrap();
+            }
+            _ => panic!("unknown helper mode"),
+        }
+    }
+
+    fn helper_command(mode: &str, marker: &Path) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", "tests::process_helper", "--nocapture"])
+            .env("GIT_VAULT_TEST_PROCESS_MODE", mode)
+            .env("GIT_VAULT_TEST_MARKER", marker)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn process_groups_stop_descendants_on_exit_and_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        for (index, mode) in ["parent-exit", "parent-wait", "parent-wait"]
+            .iter()
+            .enumerate()
+        {
+            let marker = temp.path().join(format!("marker-{index}"));
+            let child = process::spawn(&mut helper_command(mode, &marker)).unwrap();
+            let start = Instant::now();
+            let result = collect_process_output_with_timeout(child, Duration::from_secs(1));
+            assert!(marker.exists(), "descendant did not start");
+            if *mode == "parent-exit" {
+                assert!(result.unwrap().status.success());
+            } else {
+                assert!(matches!(result, Err(Error::Git(_))));
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+        }
+        thread::sleep(Duration::from_secs(2));
+        for index in 0..3 {
+            assert!(!temp.path().join(format!("marker-{index}.escaped")).exists());
+        }
+    }
+
+    #[test]
+    fn managed_process_completes_normally() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = helper_command("unused", &temp.path().join("marker"));
+        command.env_remove("GIT_VAULT_TEST_PROCESS_MODE");
+        let output = collect_process_output(process::spawn(&mut command).unwrap()).unwrap();
+        assert!(output.status.success());
+        assert!(!output.stdout.is_empty());
     }
 
     #[cfg(windows)]
