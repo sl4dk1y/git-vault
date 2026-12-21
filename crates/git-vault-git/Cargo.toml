@@ -7,6 +7,8 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+git-vault-core = { path = "../git-vault-core" }
 git-vault-storage = { path = "../git-vault-storage" }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }

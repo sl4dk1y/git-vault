@@ -14,8 +14,14 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 mod github;
+mod remote;
 pub use github::create_github_snapshot;
 use github::validate_github_metadata;
+pub use remote::{
+    AssetSource, MAX_ASSET_BYTES, MAX_ASSETS, MAX_ASSETS_BYTES, RemoteAsset, RemoteCapture,
+    RemoteMetadata, RemoteSnapshot, create_remote_snapshot, restore_remote_payloads,
+    verified_remote_snapshot,
+};
 
 const VAULT_FORMAT: &str = "git-vault-vault";
 const VAULT_VERSION: u32 = 1;
@@ -25,6 +31,8 @@ const GIT_SNAPSHOT_FORMAT: &str = "git-vault-git-snapshot";
 const GIT_SNAPSHOT_VERSION: u32 = 3;
 const GITHUB_SNAPSHOT_FORMAT: &str = "git-vault-github-metadata";
 const GITHUB_SNAPSHOT_VERSION: u32 = 4;
+const REMOTE_FORMAT: &str = "git-vault-github-backup";
+const REMOTE_VERSION: u32 = 5;
 const VAULT_META: &str = ".git-vault.json";
 const LOCK_FILE: &str = ".git-vault.lock";
 const MANIFEST: &str = "manifest.json";
@@ -63,6 +71,8 @@ pub struct Manifest {
     pub git: Option<GitSnapshotMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GitHubMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +403,7 @@ pub fn create_git_snapshot(
             files: vec![file],
             git: Some(metadata),
             github: None,
+            remote: None,
         };
         validate_manifest(&manifest, &id)?;
         let bytes = serde_json::to_vec_pretty(&manifest)
@@ -549,6 +560,7 @@ fn create_snapshot_with_hook(
             files,
             git: None,
             github: None,
+            remote: None,
         };
         validate_manifest(&manifest, &id)?;
         hook(CreatePoint::BeforeManifestWrite, &stage, &data)?;
@@ -1259,6 +1271,11 @@ fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
     {
         github::verify_github_payloads(&data, metadata, &manifest.files)?;
     }
+    if let Some(remote) = &manifest.remote {
+        if report.damaged.is_empty() && report.extra.is_empty() {
+            remote::verify_payloads(&data, remote)?;
+        }
+    }
     report.verified = true;
     Ok(report)
 }
@@ -1270,11 +1287,17 @@ fn validate_manifest(manifest: &Manifest, expected_id: &str) -> Result<()> {
         manifest.source.kind.as_str(),
     ) {
         (SNAPSHOT_VERSION, SNAPSHOT_FORMAT, "local-directory")
-            if manifest.git.is_none() && manifest.github.is_none() => {}
+            if manifest.git.is_none() && manifest.github.is_none() && manifest.remote.is_none() => {
+        }
         (GIT_SNAPSHOT_VERSION, GIT_SNAPSHOT_FORMAT, "git-repository")
-            if manifest.git.is_some() && manifest.github.is_none() => {}
+            if manifest.git.is_some() && manifest.github.is_none() && manifest.remote.is_none() => {
+        }
         (GITHUB_SNAPSHOT_VERSION, GITHUB_SNAPSHOT_FORMAT, "github-metadata")
-            if manifest.git.is_none() && manifest.github.is_some() => {}
+            if manifest.git.is_none() && manifest.github.is_some() && manifest.remote.is_none() => {
+        }
+        (REMOTE_VERSION, REMOTE_FORMAT, "github-repository")
+            if manifest.git.is_some() && manifest.github.is_some() && manifest.remote.is_some() => {
+        }
         _ => {
             return Err(Error::Corrupt(format!(
                 "unsupported or inconsistent snapshot format/version/source: {}/{}/{}",
@@ -1333,7 +1356,31 @@ fn validate_manifest(manifest: &Manifest, expected_id: &str) -> Result<()> {
         }
     }
     if let Some(github) = &manifest.github {
-        validate_github_metadata(github, &manifest.files)?;
+        if let Some(remote) = &manifest.remote {
+            remote::validate(remote, github, &manifest.files)?;
+            let files: Vec<_> = manifest
+                .files
+                .iter()
+                .filter(|f| f.path.starts_with("github/"))
+                .map(|f| FileEntry {
+                    path: f.path.clone(),
+                    size: f.size,
+                    sha256: f.sha256.clone(),
+                })
+                .collect();
+            validate_github_metadata(github, &files)?;
+        } else {
+            validate_github_metadata(github, &manifest.files)?;
+        }
+    }
+    if let (Some(remote), Some(git)) = (&manifest.remote, &manifest.git) {
+        if git.head.symbolic_ref.as_deref()
+            != Some(&format!("refs/heads/{}", remote.default_branch))
+        {
+            return Err(Error::Corrupt(
+                "unified Git HEAD and default branch disagree".into(),
+            ));
+        }
     }
     if let Some(git) = &manifest.git {
         validate_git_metadata(git)?;
@@ -2550,6 +2597,7 @@ mod tests {
                 .collect(),
             git: None,
             github: None,
+            remote: None,
         };
         assert!(validate_manifest(&manifest("2026-02-31T00:00:00Z", vec![]), &id).is_err());
         assert!(
@@ -2646,6 +2694,7 @@ mod tests {
                 }],
                 git: None,
                 github: None,
+                remote: None,
             };
             let bytes = serde_json::to_vec(&m).unwrap();
             fs::write(snapshot.join(MANIFEST), bytes).unwrap();

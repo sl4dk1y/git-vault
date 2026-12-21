@@ -603,3 +603,45 @@ fn pagination_cannot_change_scope_or_skip_pages() {
         ));
     }
 }
+
+#[test]
+fn release_asset_download_is_bounded_and_redirects_do_not_leak() {
+    let server = Server::new(|path, _| match path {
+        "/repos/owner/repo/releases/assets/1" => (200, vec![], b"abc".to_vec()),
+        "/repos/owner/repo/releases/assets/2" => (
+            302,
+            vec![("Location".into(), "https://example.invalid/asset".into())],
+            vec![],
+        ),
+        _ => status(404),
+    });
+    let client = server.client(true);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("asset");
+    client.download_asset("owner/repo", 1, 3, &path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    assert!(
+        client
+            .download_asset("owner/repo", 1, 2, &temp.path().join("wrong"))
+            .is_err()
+    );
+    assert!(matches!(
+        client.download_asset("owner/repo", 2, 0, &temp.path().join("redirect")),
+        Err(Error::UnsafeLink)
+    ));
+    assert!(matches!(
+        client.download_asset(
+            "owner/repo",
+            1,
+            129 * 1024 * 1024,
+            &temp.path().join("large")
+        ),
+        Err(Error::Limit)
+    ));
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.iter().all(|r| {
+        r.starts_with("GET ")
+            && r.to_lowercase()
+                .contains("accept: application/octet-stream")
+    }));
+}

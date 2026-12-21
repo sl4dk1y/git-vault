@@ -66,17 +66,36 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
     let repo = validate_repository_path(repository)?;
     let scratch = Scratch::new("git-backup")?;
     let git = GitContext::new(scratch.path())?;
-    let version =
-        text_output(git.checked("git version", scratch.path(), strings(&["--version"]))?)?;
+    let (bundle, metadata) = prepare_bundle(&repo, scratch.path(), &git)?;
+    let object_format_for_check = metadata.object_format.clone();
+    let metadata_for_check = metadata.clone();
+    let result = storage::create_git_snapshot(vault, &bundle, metadata, |staged_bundle| {
+        verify_bundle(
+            &git,
+            staged_bundle,
+            &object_format_for_check,
+            Some(&metadata_for_check),
+        )
+        .map_err(|error| error.to_string())
+    })?;
+    Ok(result)
+}
+
+fn prepare_bundle(
+    repo: &Path,
+    scratch: &Path,
+    git: &GitContext,
+) -> Result<(PathBuf, GitSnapshotMetadata)> {
+    let version = text_output(git.checked("git version", scratch, strings(&["--version"]))?)?;
     let is_bare = text_output(git.checked(
         "repository type",
-        &repo,
+        repo,
         strings(&["rev-parse", "--is-bare-repository"]),
     )?)?;
     if is_bare != "true" {
         let inside = text_output(git.checked(
             "repository validation",
-            &repo,
+            repo,
             strings(&["rev-parse", "--is-inside-work-tree"]),
         )?)?;
         if inside != "true" {
@@ -85,11 +104,11 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
             ));
         }
     }
-    reject_linked_worktree(&git, &repo)?;
-    reject_partial_or_external_objects(&git, &repo)?;
+    reject_linked_worktree(git, repo)?;
+    reject_partial_or_external_objects(git, repo)?;
     let shallow = text_output(git.checked(
         "shallow repository check",
-        &repo,
+        repo,
         strings(&["rev-parse", "--is-shallow-repository"]),
     )?)?;
     if shallow == "true" {
@@ -99,13 +118,13 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
     }
     git.checked(
         "Git object integrity check",
-        &repo,
+        repo,
         strings(&["fsck", "--full", "--strict", "--no-reflogs"]),
     )?;
 
     let object_format = text_output(git.checked(
         "object format query",
-        &repo,
+        repo,
         strings(&["rev-parse", "--show-object-format"]),
     )?)?;
     if object_format != "sha1" && object_format != "sha256" {
@@ -113,7 +132,7 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
             "unsupported Git object format: {object_format}"
         )));
     }
-    let refs = read_refs(&git, &repo)?;
+    let refs = read_refs(git, repo)?;
     if refs.is_empty() {
         return Err(Error::Invalid(
             "empty repositories have no refs and cannot be represented by a Git bundle".into(),
@@ -121,10 +140,10 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
     }
     let head_oid = text_output(git.checked(
         "HEAD resolution",
-        &repo,
+        repo,
         strings(&["rev-parse", "--verify", "HEAD^{commit}"]),
     )?)?;
-    let head_ref_output = git.run(&repo, strings(&["symbolic-ref", "--quiet", "HEAD"]))?;
+    let head_ref_output = git.run(repo, strings(&["symbolic-ref", "--quiet", "HEAD"]))?;
     let symbolic_ref = if head_ref_output.status.success() {
         Some(text_output(head_ref_output.stdout)?)
     } else if head_ref_output.status.code() == Some(1) {
@@ -136,7 +155,7 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
         let mut args = strings(&["for-each-ref", "--contains"]);
         args.push(head_oid.clone().into());
         args.extend(strings(&["--format=%(refname)"]));
-        let containing_refs = git.checked("detached HEAD reachability check", &repo, args)?;
+        let containing_refs = git.checked("detached HEAD reachability check", repo, args)?;
         if containing_refs.is_empty() {
             return Err(Error::Invalid(
                 "detached HEAD is not reachable from any ref; refusing a lossy bundle".into(),
@@ -154,23 +173,50 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
         },
     };
 
-    let bundle = scratch.path().join("repository.bundle");
+    let bundle = scratch.join("repository.bundle");
     let mut bundle_args = strings(&["bundle", "create"]);
     bundle_args.push(bundle.as_os_str().to_os_string());
     bundle_args.extend(strings(&["--all"]));
-    git.checked("bundle creation", &repo, bundle_args)?;
-    let object_format_for_check = object_format.clone();
-    let metadata_for_check = metadata.clone();
-    let result = storage::create_git_snapshot(vault, &bundle, metadata, |staged_bundle| {
-        verify_bundle(
-            &git,
-            staged_bundle,
-            &object_format_for_check,
-            Some(&metadata_for_check),
-        )
-        .map_err(|error| error.to_string())
-    })?;
-    Ok(result)
+    git.checked("bundle creation", repo, bundle_args)?;
+    Ok((bundle, metadata))
+}
+
+/// Capture the advertised GitHub mirror into an isolated caller-owned temporary directory.
+/// The caller must provide a private, fresh directory and remove it after the operation.
+pub fn capture_github_bundle(
+    full_name: &str,
+    scratch: &Path,
+) -> Result<(PathBuf, GitSnapshotMetadata)> {
+    if !git_vault_core_name_valid(full_name) {
+        return Err(Error::Invalid("invalid GitHub repository identity".into()));
+    }
+    let scratch = validate_repository_path(scratch)?;
+    let git = GitContext::new(&scratch)?;
+    let mirror = scratch.join("mirror.git");
+    let url = format!("https://github.com/{full_name}.git");
+    let mut args = strings(&["clone", "--mirror", "--no-local", "--"]);
+    args.push(url.into());
+    args.push(git_argument_path(&mirror));
+    let token = match env::var("GIT_VAULT_GITHUB_TOKEN") {
+        Ok(value) if value.is_empty() => None,
+        Ok(value) if value.bytes().all(|b| b.is_ascii_graphic()) => Some(value),
+        Ok(_) | Err(env::VarError::NotUnicode(_)) => {
+            return Err(Error::Invalid("invalid GitHub token".into()));
+        }
+        Err(env::VarError::NotPresent) => None,
+    };
+    let output = git.run_network(&scratch, args, token.as_deref())?;
+    if !output.status.success() || output.truncated {
+        // Git diagnostics can contain server-controlled text and credentials.
+        return Err(Error::Git("GitHub mirror clone failed".into()));
+    }
+    let (bundle, metadata) = prepare_bundle(&mirror, &scratch, &git)?;
+    verify_bundle(&git, &bundle, &metadata.object_format, Some(&metadata))?;
+    Ok((bundle, metadata))
+}
+
+fn git_vault_core_name_valid(name: &str) -> bool {
+    git_vault_core::github::valid_repository_name(name)
 }
 
 pub fn verify_snapshot_bundle(vault: &Path, snapshot_id: &str) -> Result<bool> {
@@ -453,6 +499,51 @@ fn verify_bundle(
         },
     )
     .map_err(|error| Error::Corrupt(error.to_string()))?;
+    let imported = git
+        .scratch
+        .path()
+        .join(format!("import-{}", Uuid::new_v4()));
+    git.checked("bundle object import", git.scratch.path(), {
+        let mut args = strings(&[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--mirror",
+            "--",
+        ]);
+        args.push(git_argument_path(bundle));
+        args.push(git_argument_path(&imported));
+        args
+    })
+    .map_err(|error| Error::Corrupt(error.to_string()))?;
+    git.checked(
+        "bundle object connectivity",
+        &imported,
+        strings(&["fsck", "--full", "--strict", "--no-reflogs"]),
+    )
+    .map_err(|error| Error::Corrupt(error.to_string()))?;
+    if let Some(expected) = expected {
+        if read_refs(git, &imported)? != expected.refs {
+            return Err(Error::Corrupt(
+                "bundle refs or peeled IDs differ from manifest".into(),
+            ));
+        }
+        let oid = text_output(git.checked("bundle HEAD object", &imported, {
+            let mut args = strings(&["rev-parse", "--verify"]);
+            args.push(format!("{}^{{commit}}", expected.head.object_id).into());
+            args
+        })?)?;
+        if oid != expected.head.object_id
+            || expected.head.symbolic_ref.as_ref().is_some_and(|name| {
+                !expected
+                    .refs
+                    .iter()
+                    .any(|r| &r.name == name && r.object_id == oid)
+            })
+        {
+            return Err(Error::Corrupt("bundle HEAD differs from manifest".into()));
+        }
+    }
     let heads = git
         .checked("bundle ref enumeration", &verify_repo, {
             let mut args = strings(&["bundle", "list-heads"]);
@@ -597,6 +688,57 @@ impl GitContext {
             template_dir,
             binary,
         })
+    }
+
+    fn run_network(
+        &self,
+        cwd: &Path,
+        args: Vec<OsString>,
+        token: Option<&str>,
+    ) -> Result<CommandOutput> {
+        use base64::Engine;
+        let mut command = Command::new(&self.binary);
+        command
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.scratch.path())
+            .env("GIT_CONFIG_GLOBAL", &self.global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", &self.template_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GIT_PROTOCOL_FROM_USER", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_CONFIG_COUNT", if token.is_some() { "3" } else { "2" })
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "")
+            .env("GIT_CONFIG_KEY_1", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_1", "false")
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(token) = token {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+            command
+                .env("GIT_CONFIG_KEY_2", "http.https://github.com/.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_2",
+                    format!("Authorization: Basic {encoded}"),
+                );
+        }
+        #[cfg(windows)]
+        if let Some(root) = env::var_os("SYSTEMROOT") {
+            command.env("SYSTEMROOT", root);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| Error::Git("could not start GitHub mirror clone".into()))?;
+        collect_process_output(&mut child)
     }
 
     fn run(&self, cwd: &Path, args: Vec<OsString>) -> Result<CommandOutput> {
@@ -766,6 +908,43 @@ fn text_output(output: Vec<u8>) -> Result<String> {
     String::from_utf8(output)
         .map(|value| value.trim().to_owned())
         .map_err(|_| Error::Git("Git returned non-UTF-8 output".into()))
+}
+
+/// Restore a unified snapshot into a new directory without contacting GitHub.
+pub fn restore_remote_repository(
+    vault: &Path,
+    snapshot_id: &str,
+    destination: &Path,
+    dry_run: bool,
+) -> Result<GitRestoreResult> {
+    let remote = storage::verified_remote_snapshot(vault, snapshot_id)?
+        .ok_or_else(|| Error::Invalid("not a unified GitHub snapshot".into()))?;
+    let checked = restore_repository(vault, snapshot_id, destination, true)?;
+    let destination = storage::prepare_restore_destination_for_vault(vault, destination)?;
+    if dry_run {
+        return Ok(checked);
+    }
+    let stage = storage::create_restore_staging(&destination)?;
+    let restored = restore_repository(vault, snapshot_id, &stage.join("repository.git"), false)?;
+    if restored.state != RestoreState::Published {
+        return Err(Error::Git(
+            "restored mirror has uncertain durability".into(),
+        ));
+    }
+    storage::restore_remote_payloads(vault, snapshot_id, &stage)?;
+    let state = storage::publish_restore_staging(&stage, &destination)?;
+    Ok(GitRestoreResult {
+        refs: remote.bundle.metadata.refs.len(),
+        object_format: remote.bundle.metadata.object_format,
+        state,
+    })
+}
+
+/// Check a staged bundle against its recorded refs and complete object database.
+pub fn verify_staged_bundle(path: &Path, metadata: &GitSnapshotMetadata) -> Result<()> {
+    let scratch = Scratch::new("git-verify")?;
+    let git = GitContext::new(scratch.path())?;
+    verify_bundle(&git, path, &metadata.object_format, Some(metadata))
 }
 
 #[cfg(test)]

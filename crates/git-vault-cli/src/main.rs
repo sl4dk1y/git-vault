@@ -1,3 +1,5 @@
+mod remote;
+
 use clap::{Parser, Subcommand};
 use git_vault_git::{
     Error as GitError, backup_repository, restore_repository, verify_snapshot_bundle,
@@ -107,6 +109,24 @@ enum GitCommand {
 
 #[derive(Debug, Subcommand)]
 enum GithubCommand {
+    /// Capture a GitHub repository, metadata and release assets in one snapshot.
+    Backup {
+        #[arg(long, value_name = "OWNER/REPOSITORY")]
+        repo: String,
+        #[arg(long, value_name = "DIR")]
+        vault: PathBuf,
+    },
+    /// Restore a unified snapshot locally.
+    Restore {
+        #[arg(long, value_name = "DIR")]
+        vault: PathBuf,
+        #[arg(long, value_name = "ID")]
+        snapshot: String,
+        #[arg(long, value_name = "DIR")]
+        destination: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inspect authentication.
     Auth {
         #[command(subcommand)]
@@ -158,8 +178,42 @@ enum MetadataCommand {
 }
 
 fn github(command: GithubCommand) -> std::result::Result<(), (i32, String)> {
+    let command = match command {
+        GithubCommand::Restore {
+            vault,
+            snapshot,
+            destination,
+            dry_run,
+        } => {
+            let result =
+                git_vault_git::restore_remote_repository(&vault, &snapshot, &destination, dry_run)
+                    .map_err(map_git_error)?;
+            match result.state {
+                RestoreState::DryRunReady => {
+                    println!("Dry run: unified snapshot {snapshot} can be restored")
+                }
+                RestoreState::Published => println!(
+                    "Restored unified snapshot {snapshot} to {}",
+                    destination.display()
+                ),
+                RestoreState::PublishedWithUncertainDurability => {
+                    return Err((
+                        4,
+                        format!(
+                            "restore published with uncertain durability: {}",
+                            destination.display()
+                        ),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        other => other,
+    };
     let client = git_vault_github::Client::from_environment().map_err(map_github_error)?;
     match command {
+        GithubCommand::Restore { .. } => unreachable!(),
+        GithubCommand::Backup { repo, vault } => return remote::backup(&client, &repo, &vault),
         GithubCommand::Auth {
             command: AuthCommand::Status,
         } => match client.identity().map_err(map_github_error)? {
