@@ -163,6 +163,16 @@ fn unified_round_trip_and_reject_incomplete_or_corrupt_assets() {
     };
     assert!(publish(&assets[..1]).is_err());
     let snapshot = publish(&assets).unwrap();
+    let manifest_path = vault
+        .join("snapshots")
+        .join(&snapshot.id)
+        .join("manifest.json");
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let mut reversed: Value = serde_json::from_slice(&original_manifest).unwrap();
+    reversed["remote"]["completed_at"] = json!("2026-12-16T12:00:00Z");
+    fs::write(&manifest_path, serde_json::to_vec(&reversed).unwrap()).unwrap();
+    assert!(storage::verified_remote_snapshot(&vault, &snapshot.id).is_err());
+    fs::write(&manifest_path, original_manifest).unwrap();
     let dest = temp.path().join("restored");
     let result =
         git_vault_git::restore_remote_repository(&vault, &snapshot.id, &dest, true).unwrap();
