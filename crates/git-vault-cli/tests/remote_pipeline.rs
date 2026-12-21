@@ -168,7 +168,15 @@ fn unified_round_trip_and_reject_incomplete_or_corrupt_assets() {
         git_vault_git::restore_remote_repository(&vault, &snapshot.id, &dest, true).unwrap();
     assert_eq!(result.state, storage::RestoreState::DryRunReady);
     assert!(!dest.exists());
-    git_vault_git::restore_remote_repository(&vault, &snapshot.id, &dest, false).unwrap();
+    let restored =
+        git_vault_git::restore_remote_repository(&vault, &snapshot.id, &dest, false).unwrap();
+    #[cfg(windows)]
+    assert_eq!(
+        restored.state,
+        storage::RestoreState::PublishedWithUncertainDurability
+    );
+    #[cfg(not(windows))]
+    assert_eq!(restored.state, storage::RestoreState::Published);
     assert!(dest.join("repository.git/HEAD").exists());
     assert_eq!(fs::read(dest.join("assets/81.bin")).unwrap(), b"abc");
     assert_eq!(fs::read(dest.join("assets/82.bin")).unwrap(), b"abc");

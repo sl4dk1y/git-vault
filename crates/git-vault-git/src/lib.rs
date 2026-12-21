@@ -926,13 +926,16 @@ pub fn restore_remote_repository(
     }
     let stage = storage::create_restore_staging(&destination)?;
     let restored = restore_repository(vault, snapshot_id, &stage.join("repository.git"), false)?;
-    if restored.state != RestoreState::Published {
-        return Err(Error::Git(
-            "restored mirror has uncertain durability".into(),
-        ));
-    }
+    // The inner mirror is already published within our private stage. Preserve
+    // uncertainty through the outer publication, especially on Windows.
+    let mirror_uncertain = restored.state == RestoreState::PublishedWithUncertainDurability;
     storage::restore_remote_payloads(vault, snapshot_id, &stage)?;
-    let state = storage::publish_restore_staging(&stage, &destination)?;
+    let published = storage::publish_restore_staging(&stage, &destination)?;
+    let state = if mirror_uncertain {
+        RestoreState::PublishedWithUncertainDurability
+    } else {
+        published
+    };
     Ok(GitRestoreResult {
         refs: remote.bundle.metadata.refs.len(),
         object_format: remote.bundle.metadata.object_format,
