@@ -210,7 +210,12 @@ fn unified_round_trip_and_reject_incomplete_or_corrupt_assets() {
                     .map_err(|e| e.to_string())
             },
         );
-        assert!(result.is_err(), "accepted invalid digest {digest}");
+        let error = result.unwrap_err().to_string();
+        assert!(!error.contains("test-only-token"));
+        assert!(
+            error.contains("digest"),
+            "unexpected failure for {digest}: {error}"
+        );
         assert_eq!(fs::read_dir(vault.join("snapshots")).unwrap().count(), 1);
     }
     assert!(publish(&assets[..1]).is_err());

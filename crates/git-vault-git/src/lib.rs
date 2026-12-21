@@ -1018,14 +1018,18 @@ mod tests {
             .enumerate()
         {
             let marker = temp.path().join(format!("marker-{index}"));
-            let child = process::spawn(&mut helper_command(mode, &marker)).unwrap();
+            let mut command = helper_command(mode, &marker);
+            command.env("GIT_CONFIG_VALUE_2", "synthetic-timeout-token");
+            let child = process::spawn(&mut command).unwrap();
             let start = Instant::now();
             let result = collect_process_output_with_timeout(child, Duration::from_secs(1));
             assert!(marker.exists(), "descendant did not start");
             if *mode == "parent-exit" {
                 assert!(result.unwrap().status.success());
             } else {
-                assert!(matches!(result, Err(Error::Git(_))));
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("timeout"));
+                assert!(!error.contains("synthetic-timeout-token"));
             }
             assert!(start.elapsed() < Duration::from_secs(4));
         }

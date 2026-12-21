@@ -608,6 +608,7 @@ fn pagination_cannot_change_scope_or_skip_pages() {
 fn release_asset_download_is_bounded_and_redirects_do_not_leak() {
     let server = Server::new(|path, _| match path {
         "/repos/owner/repo/releases/assets/1" => (200, vec![], b"abc".to_vec()),
+        "/repos/owner/repo/releases/assets/3" => (200, vec![], b"x".to_vec()),
         "/repos/owner/repo/releases/assets/2" => (
             302,
             vec![("Location".into(), "https://example.invalid/asset".into())],
@@ -625,10 +626,22 @@ fn release_asset_download_is_bounded_and_redirects_do_not_leak() {
             .download_asset("owner/repo", 1, 2, &temp.path().join("wrong"))
             .is_err()
     );
-    assert!(matches!(
-        client.download_asset("owner/repo", 2, 0, &temp.path().join("redirect")),
-        Err(Error::UnsafeLink)
-    ));
+    let redirect = client.download_asset("owner/repo", 2, 0, &temp.path().join("redirect"));
+    assert!(matches!(redirect, Err(Error::UnsafeLink)));
+    assert!(
+        !redirect
+            .unwrap_err()
+            .to_string()
+            .contains("test-only-token")
+    );
+    let malformed = client.download_asset("owner/repo", 3, 3, &temp.path().join("malformed"));
+    assert!(matches!(malformed, Err(Error::InvalidResponse)));
+    assert!(
+        !malformed
+            .unwrap_err()
+            .to_string()
+            .contains("test-only-token")
+    );
     assert!(matches!(
         client.download_asset(
             "owner/repo",
