@@ -46,3 +46,20 @@ Issue #7 records the LFS and submodule boundary.
 Review and owner-approved merge remain necessary. AUDIT 004 and an explicitly
 authorized LIVE TEST 003 follow this work. No Forgejo integration, incremental
 backup or Docker automation is included.
+
+
+## AUDIT 004 remediation
+
+Process groups and Windows Job Objects limit ordinary Git helper lifetimes.
+Release asset verification now compares advertised SHA-256 values with
+staged hashes. See [AUDIT 004](audits/AUDIT_004.md) for limits and regression
+coverage. No authenticated live test was performed. Issue #6 remains open
+for an actual advisory review. A separate scheduled advisory check could
+provide timely results, but needs a pinned tool and database access review.
+CI has not been changed for advisory scanning.
+
+
+On macOS ARM64, the remediation passed all required local gates with
+73 Rust tests and 9 Python tests. The full platform matrix is recorded
+in PR #18 CI. Cargo audit is unavailable locally. No advisory clearance
+is claimed.

@@ -88,3 +88,9 @@ No database or persistent credential store is used.
 The CLI coordinates the Git and GitHub providers, then passes their outputs to storage for one staged transaction. No database or new HTTP SDK is required. The Git crate adds the existing transitive base64 dependency for the GitHub HTTPS authorization header. See [ADR 0009](adr/0009-unified-github-snapshots.md) and [ADR 0010](adr/0010-github-transport-and-assets.md).
 
 See [dependency advisory review](DEPENDENCY_AUDIT.md) for the repeatable check.
+
+
+The Git process wrapper uses target-specific libc calls for Unix process
+groups and nonblocking pipes. On Windows, windows-sys supplies Job Objects,
+suspended process assignment and pipe inspection. These APIs are used
+directly to keep shutdown bounded without a process framework.

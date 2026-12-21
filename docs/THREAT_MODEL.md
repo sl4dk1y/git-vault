@@ -55,3 +55,17 @@ GitHub raw bodies can contain secrets embedded in issue text or comments. They a
 ## Remote capture boundary
 
 Git uses an isolated configuration and HTTPS-only transport with redirects disabled. Authorization is process-local and never intentionally persisted. Asset redirects use a fixed host allowlist and omit authorization. Untrusted filenames never select output paths. Size limits and complete inventory checks reject partial captures. Hashes do not authenticate a maliciously rewritten snapshot. See ADR 0010 for process-environment exposure and limitations.
+
+
+## Git process lifetime
+
+Git runs in an isolated Unix process group or a Windows kill-on-close Job
+Object. Timeout and normal completion trigger group/job cleanup. Unix
+processes can escape their group, and abrupt parent termination bypasses
+cleanup. Darwin may report EPERM for a zombie-only group; an unsignalable
+descendant cannot be excluded. Windows assignment occurs while the initial
+thread is suspended. A crash before assignment may leave a suspended process.
+Pipe polling has a deadline and does not leave reader threads behind.
+GitHub asset digests detect a mismatch against the captured API metadata when
+available. Missing digests provide only local integrity evidence. Neither
+hashes nor the API response authenticate a snapshot.

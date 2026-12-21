@@ -10,9 +10,9 @@ synthetic repositories and HTTP fixtures. No authenticated live test was run.
 | ID | Severity | Component | Status |
 | --- | --- | --- | --- |
 | A004-01 | LOW | Timestamp ordering | FIXED |
-| A004-02 | MEDIUM | Git subprocess descendants | ACCEPTED LIMITATION |
+| A004-02 | MEDIUM | Git subprocess descendants | FIXED WITH LIMITS |
 | A004-03 | INFORMATIONAL | Bundle disk usage | ACCEPTED LIMITATION |
-| A004-04 | INFORMATIONAL | Asset retries and integrity | ACCEPTED LIMITATION |
+| A004-04 | INFORMATIONAL | Asset retries and integrity | FIXED WITH LIMITS |
 | A004-05 | INFORMATIONAL | Filesystem races and cross-service consistency | ACCEPTED LIMITATION |
 | A004-06 | INFORMATIONAL | Dependency advisories | BLOCKED |
 
@@ -26,13 +26,23 @@ manifest and checks rejection. Existing formats remain unchanged.
 
 ### A004-02 — Process lifetime
 
-`crates/git-vault-git/src/lib.rs::collect_process_output_with_timeout`
-terminates the primary process on timeout. Descendants can retain pipes and
-reader threads can outlive the deadline. The inherited-pipe test establishes
-bounded collection, not process-tree termination. A descendant could retain
-resources or continue network activity. Full process-group and Windows Job
-Object management needs separate platform implementation and tests. Treat
-this as an operational limitation for owner review before live testing.
+The original timeout killed only the Git leader, leaving helpers and inherited
+pipes alive. Each invocation now creates a Unix process group or Windows Job
+Object. Windows starts Git suspended, assigns it to the job, then resumes its
+initial thread. Assignment failure aborts the invocation. Unix retains the
+leader until the group is signalled, avoiding reuse of its group ID. Darwin
+can report EPERM for a group containing only a zombie leader. On that platform
+an exited leader with EPERM is treated as cleaned up. An unsignalable member
+cannot be ruled out. Pipes are polled without reader threads and collection and
+reaping have deadlines.
+
+Synthetic tests exercise normal completion, repeated timeouts, an exited
+leader with a descendant holding both pipes, and descendant marker cleanup.
+Unix descendants can leave the group, and abrupt parent termination does not
+run cleanup. Windows kill-on-close applies after assignment; an abrupt crash
+between suspended creation and assignment can leave a suspended process.
+Job restrictions may prevent assignment. These mechanisms do not guarantee
+containment of hostile processes.
 
 ### A004-03 — Disk usage
 
@@ -49,10 +59,14 @@ Storage checks actual sizes and SHA-256 against its file inventory and
 cross-checks release IDs and names against normalized metadata. Limits are
 128 MiB per asset, 512 MiB total, 256 assets, 120 seconds per asset and
 30 minutes for the asset phase. No automatic retries are performed.
-Local SHA-256 detects subsequent changes and does not authenticate the
-download. GitHub may provide a digest in raw metadata; it is not currently
-compared with the downloaded bytes. Assess that additional integrity check
-before relying on server-provided digests.
+Raw release-asset pages retain GitHub's advertised digest. Version 5
+verification compares supported SHA-256 digests with the staged file hash
+before publication and on offline verification. Missing or null digests
+permit size and local hash checks only. Malformed or unsupported digests and
+duplicate asset IDs reject the snapshot. Hexadecimal case is ignored.
+GitHub metadata can change between requests. A digest mismatch rejects changed
+bytes when a digest was advertised. No point-in-time guarantee is made.
+See [GitHub release assets](https://docs.github.com/en/rest/releases/assets).
 
 ### A004-05 — Consistency and filesystem boundary
 
@@ -89,21 +103,16 @@ Unsupported resources and visibility restrictions remain documented.
 
 ## Verification
 
-Baseline and after changes on macOS ARM64 both passed 69 Rust tests and
-9 Python tests. Formatting, Clippy, locked build and diff checks passed.
-The targeted remote pipeline test covers reversed capture timestamps.
-Existing tests cover offline restore, corrupt assets, incomplete inventory,
-redirect isolation and inherited pipes. No authenticated live test was run.
+The remediation adds synthetic process lifetime and release digest regression
+coverage. See [the build report](../BUILD_004_REPORT.md) for current gate
+results and platform evidence. No authenticated live test was run.
 
 ## Open review items
 
-Issue #15 covers unified capture and identity, #16 bounded assets, and #17
-offline restore. Existing fixture coverage exercises these paths. Issues #5,
-#6 and #7 remain open for platform evidence, advisory review and LFS policy
-follow-up. Further process-tree failure injection, independent asset digest
-verification and platform-specific durability evidence remain open.
+Issue #6 remains open for advisory and license review. Issue #7 tracks LFS
+and submodule policy. Cross-service consistency and filesystem races remain
+accepted limitations. Windows durability remains uncertain where directory
+sync cannot be established.
 
-**Verdict — CHANGES REQUIRED.** Owner review should decide whether the
-process-tree and digest limitations are acceptable before merge. This review
-does not establish production readiness. CI for the audit commit must pass
-on all three operating systems before merge.
+**Verdict — READY FOR OWNER REVIEW.** Owner approval and successful
+three-platform CI remain necessary before merge.

@@ -54,3 +54,16 @@ IDs. Missing submodule repositories are not fetched or restored, and
 `.gitmodules` URLs are never followed. Git bundle size has no application-level
 cap and requires adequate temporary and vault disk space. Separate LFS and
 recursive submodule capture require an explicit future security design.
+
+
+## Release asset integrity
+
+GitHub's raw release-asset metadata may include a digest. A supported
+`sha256:<64 hex digits>` is compared with the SHA-256 calculated while
+copying the asset into staging. Hexadecimal case is ignored. Missing or null
+digests are accepted with local integrity checks only. Malformed values,
+unsupported algorithms, duplicate IDs and mismatches reject publication.
+Zero-byte assets are supported. Offline verification repeats the comparison
+using the raw metadata and verified file inventory. No schema fields were
+added. Metadata is observed once per page and may change during capture.
+A digest does not authenticate GitHub or prove a consistent capture.
