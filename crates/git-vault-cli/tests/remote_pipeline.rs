@@ -30,10 +30,8 @@ fn metadata() -> (MetadataDocument, Vec<CapturedPage>) {
     let repo = json!({"id":42,"name":"repo","full_name":"owner/repo","owner":{"login":"owner"},
         "visibility":"public","default_branch":"main","archived":false,"fork":false});
     let release = json!({"id":70,"name":"v1"});
-    let asset1 =
-        json!({"id":81,"name":"../same.bin","size":3,"content_type":"application/octet-stream"});
-    let asset2 =
-        json!({"id":82,"name":"../same.bin","size":3,"content_type":"application/octet-stream"});
+    let asset1 = json!({"id":81,"name":"../same.bin","size":3,"content_type":"application/octet-stream","digest":"sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"});
+    let asset2 = json!({"id":82,"name":"../same.bin","size":0,"content_type":"application/octet-stream","digest":"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"});
     let mut records = vec![github::record(Resource::Releases, &release, None).unwrap()];
     for asset in [&asset1, &asset2] {
         records.push(github::record(Resource::ReleaseAssets, asset, Some(70)).unwrap());
@@ -130,12 +128,20 @@ fn unified_round_trip_and_reject_incomplete_or_corrupt_assets() {
     let mut assets = Vec::new();
     for id in [81, 82] {
         let source = temp.path().join(format!("{id}"));
-        fs::write(&source, b"abc").unwrap();
+        fs::write(
+            &source,
+            if id == 81 {
+                b"abc".as_slice()
+            } else {
+                b"".as_slice()
+            },
+        )
+        .unwrap();
         assets.push(AssetSource {
             release_id: 70,
             asset_id: id,
             filename: "../same.bin".into(),
-            declared_size: 3,
+            declared_size: if id == 81 { 3 } else { 0 },
             content_type: Some("application/octet-stream".into()),
             source,
         });
@@ -161,6 +167,52 @@ fn unified_round_trip_and_reject_incomplete_or_corrupt_assets() {
             },
         )
     };
+    for digest in [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256:abc",
+        "sha256:zzzz",
+        "sha512:abcd",
+        "",
+    ] {
+        let mut changed: Vec<_> = pages
+            .iter()
+            .map(|p| CapturedPage {
+                resource: p.resource,
+                endpoint: p.endpoint.clone(),
+                captured_at: p.captured_at.clone(),
+                page: p.page,
+                record_count: p.record_count,
+                bytes: p.bytes.clone(),
+            })
+            .collect();
+        let page = changed
+            .iter_mut()
+            .find(|p| p.resource == Resource::ReleaseAssets)
+            .unwrap();
+        let mut body: Value = serde_json::from_slice(&page.bytes).unwrap();
+        body[0]["digest"] = json!(digest);
+        page.bytes = serde_json::to_vec(&body).unwrap();
+        let result = storage::create_remote_snapshot(
+            &vault,
+            storage::RemoteCapture {
+                bundle: &bundle.path,
+                git: bundle.metadata.clone(),
+                document: &document,
+                pages: &changed,
+                started_at: t,
+                metadata_started_at: t,
+                metadata_completed_at: t,
+                completed_at: t,
+                assets: &assets,
+            },
+            |path| {
+                git_vault_git::verify_staged_bundle(path, &bundle.metadata)
+                    .map_err(|e| e.to_string())
+            },
+        );
+        assert!(result.is_err(), "accepted invalid digest {digest}");
+        assert_eq!(fs::read_dir(vault.join("snapshots")).unwrap().count(), 1);
+    }
     assert!(publish(&assets[..1]).is_err());
     let snapshot = publish(&assets).unwrap();
     let manifest_path = vault
@@ -189,7 +241,7 @@ fn unified_round_trip_and_reject_incomplete_or_corrupt_assets() {
     assert_eq!(restored.state, storage::RestoreState::Published);
     assert!(dest.join("repository.git/HEAD").exists());
     assert_eq!(fs::read(dest.join("assets/81.bin")).unwrap(), b"abc");
-    assert_eq!(fs::read(dest.join("assets/82.bin")).unwrap(), b"abc");
+    assert_eq!(fs::read(dest.join("assets/82.bin")).unwrap(), b"");
     assert!(dest.join("github/records.json").exists());
     assert!(git_vault_git::restore_remote_repository(&vault, &snapshot.id, &dest, false).is_err());
     let asset = vault

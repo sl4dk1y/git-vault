@@ -1273,7 +1273,14 @@ fn verify_snapshot_dir(dir: &Path, expected_id: &str) -> Result<VerifyReport> {
     }
     if let Some(remote) = &manifest.remote {
         if report.damaged.is_empty() && report.extra.is_empty() {
-            remote::verify_payloads(&data, remote)?;
+            remote::verify_payloads(
+                &data,
+                remote,
+                manifest
+                    .github
+                    .as_ref()
+                    .ok_or_else(|| Error::Corrupt("missing GitHub metadata".into()))?,
+            )?;
         }
     }
     report.verified = true;

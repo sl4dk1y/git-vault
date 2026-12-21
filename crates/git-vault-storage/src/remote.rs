@@ -99,7 +99,27 @@ pub(super) fn validate(
     Ok(())
 }
 
-pub(super) fn verify_payloads(data: &Path, remote: &RemoteMetadata) -> Result<()> {
+fn advertised_digest(value: Option<&serde_json::Value>) -> Result<Option<String>> {
+    let bad = || Error::Corrupt("invalid or unsupported release asset digest".into());
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let text = value.as_str().ok_or_else(bad)?;
+    let (algorithm, hex) = text.split_once(':').ok_or_else(bad)?;
+    if !algorithm.eq_ignore_ascii_case("sha256")
+        || hex.len() != 64
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(bad());
+    }
+    Ok(Some(hex.to_ascii_lowercase()))
+}
+
+pub(super) fn verify_payloads(
+    data: &Path,
+    remote: &RemoteMetadata,
+    github: &GitHubMetadata,
+) -> Result<()> {
     let bytes = read_limited(&data.join("github/records.json"), 64 * 1024 * 1024)?;
     let document: MetadataDocument = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Corrupt("invalid unified metadata".into()))?;
@@ -115,7 +135,46 @@ pub(super) fn verify_payloads(data: &Path, remote: &RemoteMetadata) -> Result<()
     if records.len() != remote.assets.len() {
         return Err(Error::Corrupt("incomplete release asset capture".into()));
     }
+    // The raw release-assets pages retain the advertised digest without a
+    // schema extension. Reject duplicate IDs even if normalized records were deduplicated.
+    let mut advertised = BTreeMap::new();
+    for page in github
+        .inventory
+        .iter()
+        .filter(|p| p.resource == Resource::ReleaseAssets)
+    {
+        let bytes = read_limited(&data.join(&page.path), 8 * 1024 * 1024)?;
+        let values: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Corrupt("invalid release asset page".into()))?;
+        for value in values
+            .as_array()
+            .ok_or_else(|| Error::Corrupt("invalid release asset page".into()))?
+        {
+            let id = value
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| Error::Corrupt("invalid release asset id".into()))?;
+            let digest = advertised_digest(value.get("digest"))?;
+            if advertised.insert(id, digest).is_some() {
+                return Err(Error::Corrupt("duplicate release asset id".into()));
+            }
+        }
+    }
+    if advertised.len() != remote.assets.len() {
+        return Err(Error::Corrupt(
+            "incomplete raw release asset inventory".into(),
+        ));
+    }
     for asset in &remote.assets {
+        let digest = advertised
+            .get(&asset.asset_id)
+            .ok_or_else(|| Error::Corrupt("missing raw release asset".into()))?;
+        if digest
+            .as_ref()
+            .is_some_and(|expected| expected != &asset.sha256)
+        {
+            return Err(Error::Corrupt("release asset digest mismatch".into()));
+        }
         let r = records
             .get(&asset.asset_id)
             .ok_or_else(|| Error::Corrupt("unknown release asset".into()))?;
@@ -367,4 +426,31 @@ pub fn restore_remote_payloads(vault: &Path, id: &str, stage: &Path) -> Result<(
         restore_file(data, stage, entry)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn advertised_digest_policy() {
+        assert_eq!(advertised_digest(None).unwrap(), None);
+        assert_eq!(advertised_digest(Some(&json!(null))).unwrap(), None);
+        let hex = "A".repeat(64);
+        assert_eq!(
+            advertised_digest(Some(&json!(format!("SHA256:{hex}")))).unwrap(),
+            Some("a".repeat(64))
+        );
+        for value in [
+            json!(42),
+            json!(""),
+            json!("sha256:abc"),
+            json!(format!("sha256:{}", "g".repeat(64))),
+            json!(format!("sha512:{hex}")),
+            json!(format!("sha256:{hex}:extra")),
+        ] {
+            assert!(advertised_digest(Some(&value)).is_err());
+        }
+    }
 }
