@@ -430,9 +430,6 @@ dependencies = [
 [[package]]
 name = "git-vault-forgejo"
 version = "0.1.0"
-dependencies = [
- "git-vault-core",
-]
 
 [[package]]
 name = "git-vault-git"

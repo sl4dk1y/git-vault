@@ -5,6 +5,3 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-
-[dependencies]
-git-vault-core = { path = "../git-vault-core" }
