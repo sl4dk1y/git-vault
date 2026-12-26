@@ -4,6 +4,9 @@ All notable changes are recorded here. This project has not made a release.
 
 ## Unreleased
 
+- Bound Git helper lifetime with process groups or Windows Job Objects.
+- Verify advertised release asset SHA-256 digests before publishing snapshots.
+
 - Record authenticated and anonymous LIVE TEST 002 validation and its coverage limits.
 - Fix local validation of restored GitHub paths and add safe stage diagnostics.
 
@@ -23,3 +26,7 @@ All notable changes are recorded here. This project has not made a release.
 - Forgejo integration and synchronization remain unimplemented.
 - Added initial Rust workspace and cross-platform CI workflow.
 - Added research, requirements, architecture, backup format, API capability, threat model, and project governance documents.
+
+## BUILD 004
+
+- Add unified GitHub backup, bounded release downloads, version 5 verification and offline restore.

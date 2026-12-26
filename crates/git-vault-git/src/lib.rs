@@ -9,12 +9,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+mod process;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -66,17 +67,36 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
     let repo = validate_repository_path(repository)?;
     let scratch = Scratch::new("git-backup")?;
     let git = GitContext::new(scratch.path())?;
-    let version =
-        text_output(git.checked("git version", scratch.path(), strings(&["--version"]))?)?;
+    let (bundle, metadata) = prepare_bundle(&repo, scratch.path(), &git)?;
+    let object_format_for_check = metadata.object_format.clone();
+    let metadata_for_check = metadata.clone();
+    let result = storage::create_git_snapshot(vault, &bundle, metadata, |staged_bundle| {
+        verify_bundle(
+            &git,
+            staged_bundle,
+            &object_format_for_check,
+            Some(&metadata_for_check),
+        )
+        .map_err(|error| error.to_string())
+    })?;
+    Ok(result)
+}
+
+fn prepare_bundle(
+    repo: &Path,
+    scratch: &Path,
+    git: &GitContext,
+) -> Result<(PathBuf, GitSnapshotMetadata)> {
+    let version = text_output(git.checked("git version", scratch, strings(&["--version"]))?)?;
     let is_bare = text_output(git.checked(
         "repository type",
-        &repo,
+        repo,
         strings(&["rev-parse", "--is-bare-repository"]),
     )?)?;
     if is_bare != "true" {
         let inside = text_output(git.checked(
             "repository validation",
-            &repo,
+            repo,
             strings(&["rev-parse", "--is-inside-work-tree"]),
         )?)?;
         if inside != "true" {
@@ -85,11 +105,11 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
             ));
         }
     }
-    reject_linked_worktree(&git, &repo)?;
-    reject_partial_or_external_objects(&git, &repo)?;
+    reject_linked_worktree(git, repo)?;
+    reject_partial_or_external_objects(git, repo)?;
     let shallow = text_output(git.checked(
         "shallow repository check",
-        &repo,
+        repo,
         strings(&["rev-parse", "--is-shallow-repository"]),
     )?)?;
     if shallow == "true" {
@@ -99,13 +119,13 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
     }
     git.checked(
         "Git object integrity check",
-        &repo,
+        repo,
         strings(&["fsck", "--full", "--strict", "--no-reflogs"]),
     )?;
 
     let object_format = text_output(git.checked(
         "object format query",
-        &repo,
+        repo,
         strings(&["rev-parse", "--show-object-format"]),
     )?)?;
     if object_format != "sha1" && object_format != "sha256" {
@@ -113,7 +133,7 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
             "unsupported Git object format: {object_format}"
         )));
     }
-    let refs = read_refs(&git, &repo)?;
+    let refs = read_refs(git, repo)?;
     if refs.is_empty() {
         return Err(Error::Invalid(
             "empty repositories have no refs and cannot be represented by a Git bundle".into(),
@@ -121,10 +141,10 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
     }
     let head_oid = text_output(git.checked(
         "HEAD resolution",
-        &repo,
+        repo,
         strings(&["rev-parse", "--verify", "HEAD^{commit}"]),
     )?)?;
-    let head_ref_output = git.run(&repo, strings(&["symbolic-ref", "--quiet", "HEAD"]))?;
+    let head_ref_output = git.run(repo, strings(&["symbolic-ref", "--quiet", "HEAD"]))?;
     let symbolic_ref = if head_ref_output.status.success() {
         Some(text_output(head_ref_output.stdout)?)
     } else if head_ref_output.status.code() == Some(1) {
@@ -136,7 +156,7 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
         let mut args = strings(&["for-each-ref", "--contains"]);
         args.push(head_oid.clone().into());
         args.extend(strings(&["--format=%(refname)"]));
-        let containing_refs = git.checked("detached HEAD reachability check", &repo, args)?;
+        let containing_refs = git.checked("detached HEAD reachability check", repo, args)?;
         if containing_refs.is_empty() {
             return Err(Error::Invalid(
                 "detached HEAD is not reachable from any ref; refusing a lossy bundle".into(),
@@ -154,23 +174,47 @@ pub fn backup_repository(repository: &Path, vault: &Path) -> Result<SnapshotCrea
         },
     };
 
-    let bundle = scratch.path().join("repository.bundle");
+    let bundle = scratch.join("repository.bundle");
     let mut bundle_args = strings(&["bundle", "create"]);
     bundle_args.push(bundle.as_os_str().to_os_string());
     bundle_args.extend(strings(&["--all"]));
-    git.checked("bundle creation", &repo, bundle_args)?;
-    let object_format_for_check = object_format.clone();
-    let metadata_for_check = metadata.clone();
-    let result = storage::create_git_snapshot(vault, &bundle, metadata, |staged_bundle| {
-        verify_bundle(
-            &git,
-            staged_bundle,
-            &object_format_for_check,
-            Some(&metadata_for_check),
-        )
-        .map_err(|error| error.to_string())
-    })?;
-    Ok(result)
+    git.checked("bundle creation", repo, bundle_args)?;
+    Ok((bundle, metadata))
+}
+
+/// Capture the advertised GitHub mirror into an isolated caller-owned temporary directory.
+/// The caller must provide a private, fresh directory and remove it after the operation.
+pub fn capture_github_bundle(
+    full_name: &str,
+    scratch: &Path,
+) -> Result<(PathBuf, GitSnapshotMetadata)> {
+    if !git_vault_core_name_valid(full_name) {
+        return Err(Error::Invalid("invalid GitHub repository identity".into()));
+    }
+    let scratch = validate_repository_path(scratch)?;
+    let git = GitContext::new(&scratch)?;
+    let mirror = scratch.join("mirror.git");
+    let url = format!("https://github.com/{full_name}.git");
+    let mut args = strings(&["clone", "--mirror", "--no-local", "--"]);
+    args.push(url.into());
+    args.push(git_argument_path(&mirror));
+    let token = match env::var("GIT_VAULT_GITHUB_TOKEN") {
+        Ok(value) if value.is_empty() => None,
+        Ok(value) if value.bytes().all(|b| b.is_ascii_graphic()) => Some(value),
+        Ok(_) | Err(env::VarError::NotUnicode(_)) => {
+            return Err(Error::Invalid("invalid GitHub token".into()));
+        }
+        Err(env::VarError::NotPresent) => None,
+    };
+    let output = git.run_network(&scratch, args, token.as_deref())?;
+    ensure_clone_success(&output)?;
+    let (bundle, metadata) = prepare_bundle(&mirror, &scratch, &git)?;
+    verify_bundle(&git, &bundle, &metadata.object_format, Some(&metadata))?;
+    Ok((bundle, metadata))
+}
+
+fn git_vault_core_name_valid(name: &str) -> bool {
+    git_vault_core::github::valid_repository_name(name)
 }
 
 pub fn verify_snapshot_bundle(vault: &Path, snapshot_id: &str) -> Result<bool> {
@@ -453,6 +497,51 @@ fn verify_bundle(
         },
     )
     .map_err(|error| Error::Corrupt(error.to_string()))?;
+    let imported = git
+        .scratch
+        .path()
+        .join(format!("import-{}", Uuid::new_v4()));
+    git.checked("bundle object import", git.scratch.path(), {
+        let mut args = strings(&[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--mirror",
+            "--",
+        ]);
+        args.push(git_argument_path(bundle));
+        args.push(git_argument_path(&imported));
+        args
+    })
+    .map_err(|error| Error::Corrupt(error.to_string()))?;
+    git.checked(
+        "bundle object connectivity",
+        &imported,
+        strings(&["fsck", "--full", "--strict", "--no-reflogs"]),
+    )
+    .map_err(|error| Error::Corrupt(error.to_string()))?;
+    if let Some(expected) = expected {
+        if read_refs(git, &imported)? != expected.refs {
+            return Err(Error::Corrupt(
+                "bundle refs or peeled IDs differ from manifest".into(),
+            ));
+        }
+        let oid = text_output(git.checked("bundle HEAD object", &imported, {
+            let mut args = strings(&["rev-parse", "--verify"]);
+            args.push(format!("{}^{{commit}}", expected.head.object_id).into());
+            args
+        })?)?;
+        if oid != expected.head.object_id
+            || expected.head.symbolic_ref.as_ref().is_some_and(|name| {
+                !expected
+                    .refs
+                    .iter()
+                    .any(|r| &r.name == name && r.object_id == oid)
+            })
+        {
+            return Err(Error::Corrupt("bundle HEAD differs from manifest".into()));
+        }
+    }
     let heads = git
         .checked("bundle ref enumeration", &verify_repo, {
             let mut args = strings(&["bundle", "list-heads"]);
@@ -599,6 +688,56 @@ impl GitContext {
         })
     }
 
+    fn run_network(
+        &self,
+        cwd: &Path,
+        args: Vec<OsString>,
+        token: Option<&str>,
+    ) -> Result<CommandOutput> {
+        use base64::Engine;
+        let mut command = Command::new(&self.binary);
+        command
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.scratch.path())
+            .env("GIT_CONFIG_GLOBAL", &self.global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", &self.template_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GIT_PROTOCOL_FROM_USER", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_CONFIG_COUNT", if token.is_some() { "3" } else { "2" })
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "")
+            .env("GIT_CONFIG_KEY_1", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_1", "false")
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(token) = token {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+            command
+                .env("GIT_CONFIG_KEY_2", "http.https://github.com/.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_2",
+                    format!("Authorization: Basic {encoded}"),
+                );
+        }
+        #[cfg(windows)]
+        if let Some(root) = env::var_os("SYSTEMROOT") {
+            command.env("SYSTEMROOT", root);
+        }
+        let child = process::spawn(&mut command)
+            .map_err(|_| Error::Git("could not start GitHub mirror clone".into()))?;
+        collect_process_output(child)
+    }
+
     fn run(&self, cwd: &Path, args: Vec<OsString>) -> Result<CommandOutput> {
         let path = env::var_os("PATH").unwrap_or_default();
         #[cfg(windows)]
@@ -630,7 +769,7 @@ impl GitContext {
         if let Some(system_root) = env::var_os("SYSTEMROOT") {
             command.env("SYSTEMROOT", system_root);
         }
-        let mut child = command.spawn().map_err(|error| {
+        let child = process::spawn(&mut command).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Invalid("system Git was not found on PATH".into())
             } else {
@@ -640,7 +779,7 @@ impl GitContext {
                 ))
             }
         })?;
-        collect_process_output(&mut child)
+        collect_process_output(child)
     }
 
     fn checked(&self, label: &str, cwd: &Path, args: Vec<OsString>) -> Result<Vec<u8>> {
@@ -652,6 +791,14 @@ impl GitContext {
     }
 }
 
+fn ensure_clone_success(output: &CommandOutput) -> Result<()> {
+    // Git diagnostics can contain server-controlled text and credentials.
+    if !output.status.success() || output.truncated {
+        return Err(Error::Git("GitHub mirror clone failed".into()));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct CommandOutput {
     status: ExitStatus,
@@ -660,81 +807,56 @@ struct CommandOutput {
     truncated: bool,
 }
 
-fn collect_process_output(child: &mut Child) -> Result<CommandOutput> {
+fn collect_process_output(child: process::ManagedChild) -> Result<CommandOutput> {
     collect_process_output_with_timeout(child, COMMAND_TIMEOUT)
 }
 
 fn collect_process_output_with_timeout(
-    child: &mut Child,
+    mut child: process::ManagedChild,
     timeout: Duration,
 ) -> Result<CommandOutput> {
     let stdout = child
+        .child
         .stdout
         .take()
         .ok_or_else(|| Error::Git("Git stdout pipe was unavailable".into()))?;
     let stderr = child
+        .child
         .stderr
         .take()
         .ok_or_else(|| Error::Git("Git stderr pipe was unavailable".into()))?;
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = stdout_tx.send(read_capped(stdout));
-    });
-    thread::spawn(move || {
-        let _ = stderr_tx.send(read_capped(stderr));
-    });
+    let mut stdout = process::PipeReader::new(stdout)?;
+    let mut stderr = process::PipeReader::new(stderr)?;
     let started = Instant::now();
     let timeout_error =
         || Error::Git("Git command or output collection exceeded its timeout".into());
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let mut exited = false;
+    loop {
+        // Each read is nonblocking and bounded, including for inherited pipes.
+        let progress = stdout.poll()? | stderr.poll()?;
+        if !exited && child.exited()? {
+            child.terminate_group()?;
+            exited = true;
+        }
+        if exited && stdout.done() && stderr.done() {
+            break;
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(timeout_error());
         }
-        thread::sleep(Duration::from_millis(20).min(timeout.saturating_sub(started.elapsed())));
-    };
-    // A descendant can inherit the pipes after the primary process exits.
-    // Wait only until the same deadline. Readers may finish later when those pipes close.
-    let receive = |rx: mpsc::Receiver<io::Result<(Vec<u8>, bool)>>| {
-        rx.recv_timeout(timeout.saturating_sub(started.elapsed()))
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => timeout_error(),
-                RecvTimeoutError::Disconnected => {
-                    Error::Git("Git output reader terminated unexpectedly".into())
-                }
-            })?
-            .map_err(Error::Io)
-    };
-    let (stdout, stdout_truncated) = receive(stdout_rx)?;
-    let (stderr, stderr_truncated) = receive(stderr_rx)?;
+        if !progress {
+            thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())));
+        }
+    }
+    let status = child.reap(Duration::from_secs(2))?;
+    let (stdout, stdout_truncated) = stdout.finish();
+    let (stderr, stderr_truncated) = stderr.finish();
     Ok(CommandOutput {
         status,
         stdout,
         stderr,
         truncated: stdout_truncated || stderr_truncated,
     })
-}
-
-fn read_capped(mut reader: impl Read) -> io::Result<(Vec<u8>, bool)> {
-    let mut output = Vec::new();
-    let mut truncated = false;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let amount = reader.read(&mut buffer)?;
-        if amount == 0 {
-            break;
-        }
-        let available = MAX_CAPTURE_BYTES.saturating_sub(output.len());
-        let retained = amount.min(available);
-        output.extend_from_slice(&buffer[..retained]);
-        truncated |= retained < amount;
-    }
-    Ok((output, truncated))
 }
 
 fn command_failure(label: &str, output: &CommandOutput) -> Error {
@@ -768,44 +890,163 @@ fn text_output(output: Vec<u8>) -> Result<String> {
         .map_err(|_| Error::Git("Git returned non-UTF-8 output".into()))
 }
 
+/// Restore a unified snapshot into a new directory without contacting GitHub.
+pub fn restore_remote_repository(
+    vault: &Path,
+    snapshot_id: &str,
+    destination: &Path,
+    dry_run: bool,
+) -> Result<GitRestoreResult> {
+    let remote = storage::verified_remote_snapshot(vault, snapshot_id)?
+        .ok_or_else(|| Error::Invalid("not a unified GitHub snapshot".into()))?;
+    let checked = restore_repository(vault, snapshot_id, destination, true)?;
+    let destination = storage::prepare_restore_destination_for_vault(vault, destination)?;
+    if dry_run {
+        return Ok(checked);
+    }
+    let stage = storage::create_restore_staging(&destination)?;
+    let restored = restore_repository(vault, snapshot_id, &stage.join("repository.git"), false)?;
+    // The inner mirror is already published within our private stage. Preserve
+    // uncertainty through the outer publication, especially on Windows.
+    let mirror_uncertain = restored.state == RestoreState::PublishedWithUncertainDurability;
+    storage::restore_remote_payloads(vault, snapshot_id, &stage)?;
+    let published = storage::publish_restore_staging(&stage, &destination)?;
+    let state = if mirror_uncertain {
+        RestoreState::PublishedWithUncertainDurability
+    } else {
+        published
+    };
+    Ok(GitRestoreResult {
+        refs: remote.bundle.metadata.refs.len(),
+        object_format: remote.bundle.metadata.object_format,
+        state,
+    })
+}
+
+/// Check a staged bundle against its recorded refs and complete object database.
+pub fn verify_staged_bundle(path: &Path, metadata: &GitSnapshotMetadata) -> Result<()> {
+    let scratch = Scratch::new("git-verify")?;
+    let git = GitContext::new(scratch.path())?;
+    verify_bundle(&git, path, &metadata.object_format, Some(metadata))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn inherited_pipe_helper() {
-        match env::var("GIT_VAULT_TEST_PIPE_MODE").as_deref() {
-            Ok("parent") => {
-                let mut child = Command::new(env::current_exe().unwrap())
-                    .args(["--exact", "tests::inherited_pipe_helper", "--nocapture"])
-                    .env("GIT_VAULT_TEST_PIPE_MODE", "descendant")
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .unwrap();
-                // The test process exits while the descendant still owns the pipes.
-                thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            Ok("descendant") => thread::sleep(Duration::from_secs(4)),
-            _ => {}
+    fn credential_failure_helper() {
+        use base64::Engine;
+        let expected = format!(
+            "Authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("x-access-token:synthetic-token")
+        );
+        if env::var("GIT_CONFIG_VALUE_2").as_deref() == Ok(expected.as_str()) {
+            panic!("synthetic Git diagnostic: {expected}");
         }
     }
 
     #[test]
-    fn inherited_pipes_cannot_extend_the_collection_deadline() {
-        let mut child = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "tests::inherited_pipe_helper", "--nocapture"])
-            .env("GIT_VAULT_TEST_PIPE_MODE", "parent")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+    fn network_failure_suppresses_git_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let git =
+            GitContext::with_binary(temp.path(), env::current_exe().unwrap().into_os_string())
+                .unwrap();
+        let output = git
+            .run_network(
+                temp.path(),
+                strings(&["--exact", "tests::credential_failure_helper"]),
+                Some("synthetic-token"),
+            )
             .unwrap();
-        let start = Instant::now();
-        let result = collect_process_output_with_timeout(&mut child, Duration::from_secs(1));
-        assert!(matches!(result, Err(Error::Git(_))));
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!output.status.success());
+        let error = ensure_clone_success(&output).unwrap_err().to_string();
+        assert!(!error.contains("synthetic-token"));
+        assert!(!error.contains("Basic"));
+    }
+
+    #[test]
+    fn process_helper() {
+        let Ok(mode) = env::var("GIT_VAULT_TEST_PROCESS_MODE") else {
+            return;
+        };
+        let marker = PathBuf::from(env::var_os("GIT_VAULT_TEST_MARKER").unwrap());
+        match mode.as_str() {
+            "parent-exit" | "parent-wait" => {
+                // The parent-exit case deliberately leaves a descendant holding the pipes.
+                #[allow(clippy::zombie_processes)]
+                let mut descendant = Command::new(env::current_exe().unwrap())
+                    .args(["--exact", "tests::process_helper", "--nocapture"])
+                    .env("GIT_VAULT_TEST_PROCESS_MODE", "descendant")
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                let start = Instant::now();
+                while !marker.exists() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if mode == "parent-wait" {
+                    let _ = descendant.wait();
+                }
+            }
+            "descendant" => {
+                fs::write(&marker, b"ready").unwrap();
+                thread::sleep(Duration::from_secs(2));
+                fs::write(marker.with_extension("escaped"), b"still running").unwrap();
+            }
+            _ => panic!("unknown helper mode"),
+        }
+    }
+
+    fn helper_command(mode: &str, marker: &Path) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", "tests::process_helper", "--nocapture"])
+            .env("GIT_VAULT_TEST_PROCESS_MODE", mode)
+            .env("GIT_VAULT_TEST_MARKER", marker)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn process_groups_stop_descendants_on_exit_and_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        for (index, mode) in ["parent-exit", "parent-wait", "parent-wait"]
+            .iter()
+            .enumerate()
+        {
+            let marker = temp.path().join(format!("marker-{index}"));
+            let mut command = helper_command(mode, &marker);
+            command.env("GIT_CONFIG_VALUE_2", "synthetic-timeout-token");
+            let child = process::spawn(&mut command).unwrap();
+            let start = Instant::now();
+            let result = collect_process_output_with_timeout(child, Duration::from_secs(1));
+            assert!(marker.exists(), "descendant did not start");
+            if *mode == "parent-exit" {
+                assert!(result.unwrap().status.success());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("timeout"));
+                assert!(!error.contains("synthetic-timeout-token"));
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+        }
+        thread::sleep(Duration::from_secs(2));
+        for index in 0..3 {
+            assert!(!temp.path().join(format!("marker-{index}.escaped")).exists());
+        }
+    }
+
+    #[test]
+    fn managed_process_completes_normally() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = helper_command("unused", &temp.path().join("marker"));
+        command.env_remove("GIT_VAULT_TEST_PROCESS_MODE");
+        let output = collect_process_output(process::spawn(&mut command).unwrap()).unwrap();
+        assert!(output.status.success());
+        assert!(!output.stdout.is_empty());
     }
 
     #[cfg(windows)]

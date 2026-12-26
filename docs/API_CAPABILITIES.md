@@ -30,3 +30,7 @@ Use a fine-grained PAT with the least read permissions for selected content. For
 Neither Git's object model nor the provider APIs promise exact restoration of account-level identities, issue/PR numbers, original timestamps, webhook deliveries, review activity, permissions, secrets, or all attachments. Preserve raw payloads and report un-restorable fields; never synthesize an author or date as though it were original.
 
 See [GitHub provider](GITHUB_PROVIDER.md) for implemented endpoints, permissions, bounds and omissions. GitHub App authentication and Forgejo operations remain planned.
+
+## BUILD 004
+
+GitHub release asset bytes can be captured via read-only API requests and safe HTTPS redirects. Local restore extracts files and a bare mirror. No GitHub writes, Forgejo restoration, LFS payload downloads or recursive submodule capture are performed.

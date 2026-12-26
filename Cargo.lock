@@ -411,6 +411,7 @@ name = "git-vault-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "git-vault-core",
  "git-vault-git",
  "git-vault-github",
  "git-vault-storage",
@@ -438,10 +439,14 @@ dependencies = [
 name = "git-vault-git"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "git-vault-core",
  "git-vault-storage",
+ "libc",
  "sha2",
  "tempfile",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # LIVE TEST 002 — Authenticated GitHub validation
 
-Status: in progress. The first owner-run authenticated session failed in the harness.
-Baseline: merge of PR #13. BUILD 004 remains deferred.
+Status: completed. The first owner-run session failed in the harness; the corrected retry passed all 11 stages.
+Baseline: merge of PR #13. Results were merged in PR #14.
 
 ## Run locally
 
@@ -59,10 +59,10 @@ target repository's current contents. Empty resources do not establish
 nonempty coverage. SHA-256 provides integrity checks and does not authenticate
 a snapshot against coordinated replacement.
 
-Issues #1 and #2 remain open until the owner reviews live results. Issue #6
+Issues #1 and #2 were recommended for closure after PR #14. Issue #6
 tracks the dependency audit when cargo-audit is unavailable.
 
-## Preparation checks
+## Preparation checks (before the successful retry)
 
 On baseline `baca131841b8f5b6ce9520fa1147021c43773de1`, formatting,
 Clippy, workspace tests and build passed on macOS. Four offline harness tests
@@ -73,8 +73,8 @@ snapshot was unchanged. This establishes semantic checking for that mutation.
 
 The missing-token guard returned exit 2 without creating a report.
 `cargo-audit` was unavailable; Issue #6 remains open. No advisory conclusion
-was made. Authenticated access, actual PAT leakage checks and live comparisons
-remain pending a successful owner-run session.
+was made. At that point authenticated access, actual PAT leakage checks and live
+comparisons were pending the successful owner-run session recorded below.
 
 ## First authenticated run and harness correction
 
@@ -133,13 +133,12 @@ tracks the blocker.
 
 Issue #1's read-only provider, credential redaction and visibility-boundary
 mock tests satisfy its acceptance criteria. The live discovery result covers
-only repositories visible to the supplied credential. Recommend closing #1
-after PR #14 merges.
+only repositories visible to the supplied credential. PR #14 merged and issue #1 was closed.
 
 Issue #2's fixtures cover pagination, rate limits, partial failures and
 unknown fields. Incomplete inventories are rejected before publication.
 The provider documentation describes release asset metadata and visibility
-limits and PR fidelity limitations. Recommend closing #2 after PR #14 merges.
+limits and PR fidelity limitations. PR #14 merged and issue #2 was closed.
 Live multi-page and nonempty release coverage remain follow-up validation
 opportunities. No resumable checkpoint or remote restore is implemented.
 

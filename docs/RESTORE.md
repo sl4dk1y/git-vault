@@ -31,3 +31,7 @@ git-vault git restore --vault <DIR> --snapshot <ID> --destination <DIR>
 ```
 
 The result is a new bare mirror repository. Before publication, Git Vault checks bundle SHA-256, verifies that the bundle has no missing prerequisites, clones it into sibling staging, restores symbolic or detached HEAD, compares all refs/object IDs with the manifest, verifies the object format, and runs `git fsck --full --strict --no-reflogs`. The bundle snapshot is read-only. Git restore dry-run may create a short-lived private scratch directory for Git's bundle verifier; it removes that scratch directory before returning and leaves the vault and destination unchanged.
+
+## Unified GitHub restore
+
+Use `github restore` for v5. It restores a bare mirror, metadata and assets into an absent destination. Dry-run verifies without writing. See [layout](REMOTE_BACKUP.md).

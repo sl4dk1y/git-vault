@@ -4,7 +4,7 @@
 
 Git Vault is a local-first tool for backing up Git repositories and selected GitHub metadata for recovery to self-hosted Forgejo. GitHub is designed as a read-only source; no cloud account or telemetry service is required.
 
-The local snapshot and restore engine and offline Git bundle flow are implemented. The tool requires explicit vault initialization, verifies content with SHA-256 manifests, restores only into new destinations, and uses the system Git executable for local repository bundles. GitHub metadata export is read-only. Forgejo integration and synchronization remain planned.
+The local snapshot and restore engine and offline Git bundle flow are implemented. The tool requires explicit vault initialization, verifies content with SHA-256 manifests, restores only into new destinations, and uses the system Git executable for local repository bundles. GitHub metadata export and unified remote backup are read-only. Forgejo integration and synchronization remain planned.
 
 ## Project status
 
@@ -46,6 +46,18 @@ See [authentication](docs/AUTHENTICATION.md) and [provider limits](docs/GITHUB_P
 Metadata snapshots can be verified and extracted offline with `verify` and
 `restore`. They may contain sensitive text and are not encrypted.
 
+## Unified GitHub backup
+
+```sh
+git-vault github backup --repo owner/repository --vault ./backup
+git-vault github restore --vault ./backup --snapshot ID --destination ./restored --dry-run
+git-vault github restore --vault ./backup --snapshot ID --destination ./restored
+```
+
+See [coverage and restore layout](docs/REMOTE_BACKUP.md). Release assets are
+bounded and required for complete publication. LFS payloads and submodule
+repositories are excluded. Authenticated live validation remains owner-run.
+
 ## Planned scope
 
 Local file snapshots capture regular files only and reject links, hard-linked payloads, and non-portable paths. Local restore requires an absent destination and does not restore filesystem metadata. Git bundle snapshots capture objects reachable from refs plus the recorded HEAD state; they omit uncommitted and untracked files, Git LFS payloads, submodule repositories, provider metadata, and local Git configuration. Snapshot format 2 remains readable; Git bundles use format 3. No automatic migration is performed. Hashes detect accidental changes but do not authenticate snapshots. A copied directory is not a point-in-time filesystem snapshot. See [`docs/RESTORE.md`](docs/RESTORE.md), [`docs/GIT_BACKUP.md`](docs/GIT_BACKUP.md), [`docs/BACKUP_FORMAT.md`](docs/BACKUP_FORMAT.md), and [`docs/audits/AUDIT_001.md`](docs/audits/AUDIT_001.md).
@@ -54,7 +66,7 @@ Vaults are not encrypted, signed, or authenticated. SHA-256 checks detect conten
 
 ## Roadmap
 
-BUILD 003 implements GitHub read-only discovery and metadata export. Forgejo capability discovery, opt-in metadata restore, and resumable synchronization remain planned. Remaining BUILD 002 work includes validating filesystem durability and path behavior on Linux and Windows. See [`ROADMAP.md`](ROADMAP.md).
+BUILD 003 implements GitHub read-only discovery and metadata export. BUILD 004 adds unified remote backup and offline restore. Forgejo capability discovery, opt-in metadata restore, and resumable synchronization remain planned. Remaining BUILD 002 work includes validating filesystem durability and path behavior on Linux and Windows. See [`ROADMAP.md`](ROADMAP.md).
 
 ## Documentation
 
