@@ -10,7 +10,7 @@ license.workspace = true
 base64 = "0.22"
 git-vault-core = { path = "../git-vault-core" }
 git-vault-storage = { path = "../git-vault-storage" }
-sha2 = "0.10"
+sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
