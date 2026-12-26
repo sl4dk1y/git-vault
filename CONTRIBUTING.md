@@ -8,12 +8,16 @@ Thanks for your interest. The project implements local snapshots and restore, pl
 
 Install stable Rust with the `rustfmt` and `clippy` components and Cargo. Local file snapshots do not require system Git; Git bundle backup, restore, and verification do. Do not install or change system components as part of project automation.
 
+Run the same checks as CI from the repository root with Python 3 and Git
+available. On macOS and Linux run
+
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked
-cargo build --workspace --locked
+python3 scripts/check.py
 ```
+
+On Windows run `python scripts/check.py`. The script runs formatting, locked
+Clippy, tests and build, Git whitespace checks, and the Python harness unit
+tests. It stops at the first failure and does not run live validation.
 
 The storage, Git, and CLI tests use isolated temporary directories and synthetic repositories only. Do not run backup or recovery experiments against real user repositories or an existing Forgejo instance.
 

@@ -29,3 +29,18 @@
 - Apache License 2.0 is confirmed for this project. Preserve the root `LICENSE` text and workspace-inherited `Apache-2.0` identifiers unless the owner explicitly changes the license.
 - Keep Git identity repository-local when needed. Do not modify global Git configuration or expose the owner's private email; prefer the verified GitHub noreply address.
 - Before fetch or push, confirm the remote is this Git Vault repository and inspect remote refs/history. Never push over existing history.
+
+## Local validation and CI
+
+Before publishing changes, complete the implementation, run
+`python3 scripts/check.py` (use `python scripts/check.py` on Windows), and
+review the complete diff and platform implications. Correct confirmed defects
+and repeat affected checks. Create logical commits and push only after local
+validation. Review the staged file list and diff for each commit.
+
+After publishing, inspect actual CI failures and identify their root causes
+before changing code. Distinguish runner cancellations from test failures.
+Consolidate related corrections where practical. Avoid speculative fixes,
+empty commits to restart CI, and repeated retries without investigation.
+Preserve useful commit history. Recommend squash merging completed feature PRs
+when appropriate, subject to owner approval.
