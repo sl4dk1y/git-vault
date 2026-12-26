@@ -41,3 +41,5 @@ The current implementation initializes a local vault, captures regular files, ve
 - GitHub export retains raw pages and normalized records and refuses incomplete publication.
 - CI runs formatting, Clippy, tests, and builds on macOS, Linux, and Windows without publishing artifacts.
 - Live metadata-write compatibility with an existing Forgejo pull mirror remains a Build 002 verification item for a disposable instance.
+
+BUILD 004 adds a unified GitHub snapshot with a self-contained bundle, complete selected metadata and release assets. All components must pass verification before publication. LFS objects and submodule repositories remain excluded.

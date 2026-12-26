@@ -51,3 +51,21 @@ This document describes both implemented MVP controls and planned controls. It d
 The current local snapshot format does not preserve filesystem metadata or authenticate data. A local process with write access to both snapshot data and manifest can replace content and recompute hashes. Windows ACLs are inherited, not set by the application.
 
 GitHub raw bodies can contain secrets embedded in issue text or comments. They are retained verbatim and cannot be guaranteed secret-free. Environment tokens can leak through the host environment. See [authentication](AUTHENTICATION.md).
+
+## Remote capture boundary
+
+Git uses an isolated configuration and HTTPS-only transport with redirects disabled. Authorization is process-local and never intentionally persisted. Asset redirects use a fixed host allowlist and omit authorization. Untrusted filenames never select output paths. Size limits and complete inventory checks reject partial captures. Hashes do not authenticate a maliciously rewritten snapshot. See ADR 0010 for process-environment exposure and limitations.
+
+
+## Git process lifetime
+
+Git runs in an isolated Unix process group or a Windows kill-on-close Job
+Object. Timeout and normal completion trigger group/job cleanup. Unix
+processes can escape their group, and abrupt parent termination bypasses
+cleanup. Darwin may report EPERM for a zombie-only group; an unsignalable
+descendant cannot be excluded. Windows assignment occurs while the initial
+thread is suspended. A crash before assignment may leave a suspended process.
+Pipe polling has a deadline and does not leave reader threads behind.
+GitHub asset digests detect a mismatch against the captured API metadata when
+available. Missing digests provide only local integrity evidence. Neither
+hashes nor the API response authenticate a snapshot.

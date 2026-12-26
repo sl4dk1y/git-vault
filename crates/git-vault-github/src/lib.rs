@@ -116,5 +116,10 @@ pub struct Export {
     pub completed_at: String,
 }
 
+/// UTC timestamp for a capture boundary.
+pub fn capture_timestamp() -> Result<String> {
+    timestamp()
+}
+
 #[cfg(test)]
 mod tests;

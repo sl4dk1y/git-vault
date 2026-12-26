@@ -257,3 +257,105 @@ fn read_error(error: std::io::Error) -> Error {
         Error::Transport
     }
 }
+
+impl Client {
+    /// Download a release asset from its canonical API endpoint. Redirects never
+    /// receive authorization, including redirects back to the API origin.
+    pub fn download_asset(
+        &self,
+        repository: &str,
+        asset_id: u64,
+        size: u64,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        validate_name(repository)?;
+        if asset_id == 0 || size > 128 * 1024 * 1024 {
+            return Err(Error::Limit);
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut url = self.url(&format!("/repos/{repository}/releases/assets/{asset_id}"))?;
+        let mut initial = true;
+        for _ in 0..=2 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(Error::Timeout)?;
+            let mut request = self
+                .http
+                .get(url.clone())
+                .timeout(remaining.min(Duration::from_secs(30)))
+                .header(ACCEPT, "application/octet-stream")
+                .header("X-GitHub-Api-Version", API_VERSION);
+            if initial {
+                self.same_origin(&url)?;
+                if let Some(token) = &self.token {
+                    let mut header = HeaderValue::from_str(&format!("Bearer {}", token.0))
+                        .map_err(|_| Error::InvalidToken)?;
+                    header.set_sensitive(true);
+                    request = request.header(AUTHORIZATION, header);
+                }
+            }
+            let mut response = request.send().map_err(|e| {
+                if e.is_timeout() {
+                    Error::Timeout
+                } else {
+                    Error::Transport
+                }
+            })?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(Error::UnsafeLink)?;
+                let target = url.join(location).map_err(|_| Error::UnsafeLink)?;
+                if target.scheme() != "https"
+                    || target.port_or_known_default() != Some(443)
+                    || !target.username().is_empty()
+                    || target.password().is_some()
+                    || target.fragment().is_some()
+                    || !matches!(
+                        target.host_str(),
+                        Some(
+                            "github.com"
+                                | "release-assets.githubusercontent.com"
+                                | "objects.githubusercontent.com"
+                                | "github-releases.githubusercontent.com"
+                        )
+                    )
+                {
+                    return Err(Error::UnsafeLink);
+                }
+                url = target;
+                initial = false;
+                continue;
+            }
+            match status {
+                200 => {}
+                401 => return Err(Error::Unauthorized),
+                403 => return Err(Error::Forbidden),
+                404 => return Err(Error::NotFound),
+                _ => return Err(Error::Http(status)),
+            }
+            if response.content_length().is_some_and(|n| n != size) {
+                return Err(Error::InvalidResponse);
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(path).map_err(|_| Error::Transport)?;
+            let copied = std::io::copy(&mut response.by_ref().take(size + 1), &mut file)
+                .map_err(read_error)?;
+            if copied != size {
+                return Err(Error::InvalidResponse);
+            }
+            file.sync_all().map_err(|_| Error::Transport)?;
+            return Ok(());
+        }
+        Err(Error::UnsafeLink)
+    }
+}

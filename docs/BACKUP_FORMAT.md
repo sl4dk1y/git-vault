@@ -100,3 +100,7 @@ The lock stores an operation UUID and process ID. A live process is reported act
 ## Source consistency
 
 The implementation copies each file and compares its size and modification time before and after the read. This can detect common concurrent file changes, but does not make the entire source tree a point-in-time snapshot. Files added or removed during traversal, same-size changes with restored timestamps, or concurrent directory edits may produce a best-effort capture. Use a filesystem snapshot or quiesce the source when point-in-time consistency is required.
+
+## Unified GitHub schema version 5
+
+The `git-vault-github-backup` format combines the v3 Git object, v4 GitHub inventory and a remote completeness and asset inventory. Generated asset paths use numeric IDs. File sizes and SHA-256 cover the bundle, metadata and assets. See [ADR 0009](adr/0009-unified-github-snapshots.md) and [restore layout](REMOTE_BACKUP.md).

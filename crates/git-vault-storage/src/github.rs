@@ -382,6 +382,7 @@ pub fn create_github_snapshot(
             files,
             git: None,
             github: Some(metadata),
+            remote: None,
         };
         validate_manifest(&manifest, &id)?;
         let bytes = serde_json::to_vec_pretty(&manifest)
