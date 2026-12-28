@@ -439,7 +439,7 @@ dependencies = [
 name = "git-vault-git"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "git-vault-core",
  "git-vault-storage",
  "libc",
